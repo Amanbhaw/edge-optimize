@@ -10,4 +10,4 @@ optimize("model.onnx", input_shape=(1,784))
 - **Measured, not claimed** — reports real size/accuracy/speed before vs after.
 - Honest scope: speedup is model- and hardware-dependent; validate accuracy on your data.
 
-MIT © Aman Bhawsar · edge-AI optimization (Jetson/CPU)
+Dual-licensed: AGPL-3.0 (free) OR commercial (paid, for closed/proprietary use). See LICENSE. Commercial: https://github.com/Amanbhaw · https://fiverr.com/amanbhawsar198 · edge-AI optimization (Jetson/CPU)
