@@ -3,7 +3,7 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 [project]
 name = "edge-optimize-onnx"
-version = "0.2.0"
+version = "0.3.0"
 description = "One-command ONNX model optimizer: audit + INT8 quantize + measured before/after benchmark."
 readme = "README.md"
 requires-python = ">=3.8"
@@ -11,5 +11,7 @@ license = {text = "AGPL-3.0-or-later"}
 authors = [{name = "Aman Bhawsar"}]
 keywords = ["onnx","quantization","edge","inference","optimization","int8","jetson"]
 dependencies = ["onnx","onnxruntime","numpy"]
+[project.scripts]
+edge-optimize = "edge_optimize:_cli"
 [tool.setuptools.packages.find]
 where = ["src"]

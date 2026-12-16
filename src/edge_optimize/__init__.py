@@ -43,14 +43,19 @@ def quantize(src,dst=None,calib=None,input_shape=None):
                 return None,"CNN/Conv: static quant needs calib=<samples> or input_shape=... to calibrate."
             calib=[np.random.randn(*input_shape).astype(np.float32) for _ in range(20)]
             synthetic=True
-        src_q=src  # pre-process (shape inference + graph opt) -> better static quant
+        src_q=src; pp=None  # pre-process (shape inference + graph opt) -> better static quant
         try:
             from onnxruntime.quantization.shape_inference import quant_pre_process
-            pp=src.replace(".onnx","_pp.onnx"); quant_pre_process(src,pp); src_q=pp
-        except Exception: pass
-        quantize_static(src_q,dst,_calib_reader(iname,calib),
-                        quant_format=QuantFormat.QDQ,weight_type=QuantType.QInt8,
-                        activation_type=QuantType.QUInt8,per_channel=True)
+            tmp=src.replace(".onnx","_pp.onnx"); quant_pre_process(src,tmp); src_q=pp=tmp
+        except Exception: pp=None
+        try:
+            quantize_static(src_q,dst,_calib_reader(iname,calib),
+                            quant_format=QuantFormat.QDQ,weight_type=QuantType.QInt8,
+                            activation_type=QuantType.QUInt8,per_channel=True)
+        finally:
+            if pp and os.path.exists(pp):
+                try: os.remove(pp)
+                except OSError: pass
         note="static INT8 QDQ per-channel (Conv/CNN)"
         if synthetic: note+=" [WARN: RANDOM calib = smoke-test only; pass real images for true accuracy]"
         return dst,note
@@ -84,3 +89,21 @@ def optimize(src, input_shape=(1,784), calib=None):
           f"{b['speedup']:.2f}x | top1 {100*b['top1_agree']:.0f}% | corr {b['corr']:.4f} | {method}")
     print(f"[output] {dst}  (optimized model + measured report)")
     return dst,b
+
+def _cli(argv=None):
+    """Shell entry point: edge-optimize model.onnx [--shape 1,3,224,224] [--calib DIR]"""
+    import argparse, glob
+    p=argparse.ArgumentParser(prog="edge-optimize",
+        description="One-command ONNX INT8 optimizer: audit + quantize + measured before/after.")
+    p.add_argument("model", help="path to the .onnx model")
+    p.add_argument("--shape", default="1,784",
+        help="input shape, comma-separated (e.g. 1,3,224,224). Default 1,784")
+    p.add_argument("--calib", default=None,
+        help="dir of .npy calibration samples for CNN (real accuracy). Omit = random smoke-test.")
+    a=p.parse_args(argv)
+    shape=tuple(int(x) for x in a.shape.split(","))
+    calib=None
+    if a.calib:
+        calib=[np.load(f) for f in sorted(glob.glob(os.path.join(a.calib,"*.npy")))] or None
+        if calib is None: print(f"[warn] no .npy files in {a.calib}; using random calib (smoke-test)")
+    optimize(a.model, input_shape=shape, calib=calib)

@@ -1,6 +1,18 @@
 # edge-optimize-onnx
 One command to make an ONNX model edge-ready: **audit + INT8 quantize + measured before/after**.
 
+```bash
+pip install edge-optimize-onnx
+
+# one command (MLP default shape)
+edge-optimize model.onnx
+
+# CNN: give the input shape, and a folder of .npy calibration samples for real accuracy
+edge-optimize yolo.onnx --shape 1,3,640,640 --calib ./calib_samples
+```
+
+Or from Python:
+
 ```python
 from edge_optimize import optimize
 
@@ -17,5 +29,6 @@ optimize("yolo.onnx", input_shape=(1,3,640,640), calib=calib)
 - **CNN/Conv** (ResNet, YOLO, MobileNet, video models) -> static INT8 QDQ per-channel with calibration.
 - **Measured, not claimed** — reports real size, top-1 agreement, output correlation, and speed before vs after.
 - Honest scope: INT8 speedup shows on large models and edge accelerators (Jetson/ARM); on tiny models or desktop x86 the quant overhead can make it slower — the tool measures and tells you. Validate accuracy on your own data; random calibration is a smoke-test only.
+- Accuracy metric: top-1 agreement is meaningful for classifiers. For detection/segmentation (e.g. YOLO) the output is boxes, so use the output correlation as the proxy and validate task metrics (mAP) on your own set. Single-input models.
 
 Dual-licensed: AGPL-3.0 (free) OR commercial (paid, for closed/proprietary use). See LICENSE. Commercial: https://github.com/Amanbhaw · https://fiverr.com/amanbhawsar198 · edge-AI optimization (Jetson/CPU)
