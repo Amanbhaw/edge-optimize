@@ -1,0 +1,2 @@
+[console_scripts]
+edge-optimize = edge_optimize:_cli

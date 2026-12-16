@@ -1,0 +1,12 @@
+LICENSE
+LICENSE-AGPL-3.0.txt
+NOTICE
+README.md
+pyproject.toml
+src/edge_optimize/__init__.py
+src/edge_optimize_onnx.egg-info/PKG-INFO
+src/edge_optimize_onnx.egg-info/SOURCES.txt
+src/edge_optimize_onnx.egg-info/dependency_links.txt
+src/edge_optimize_onnx.egg-info/entry_points.txt
+src/edge_optimize_onnx.egg-info/requires.txt
+src/edge_optimize_onnx.egg-info/top_level.txt
