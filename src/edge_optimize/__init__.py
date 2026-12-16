@@ -17,12 +17,43 @@ def audit(path):
     is_cnn="Conv" in heavy
     return {"params":params,"fp32_mb":params*4/1e6,"ops":dict(ops),"heavy":heavy,"is_cnn":is_cnn}
 
-def quantize(src,dst=None):
-    from onnxruntime.quantization import quantize_dynamic, QuantType
+def _calib_reader(input_name, samples):
+    """Wrap a list/iterable of input arrays as an ONNX CalibrationDataReader."""
+    from onnxruntime.quantization import CalibrationDataReader
+    class _R(CalibrationDataReader):
+        def __init__(s): s.it=iter(samples)
+        def get_next(s):
+            x=next(s.it,None)
+            return None if x is None else {input_name:np.asarray(x,dtype=np.float32)}
+    return _R()
+
+def quantize(src,dst=None,calib=None,input_shape=None):
+    """Dynamic INT8 for MLP/transformer (MatMul/Gemm); STATIC INT8 (QDQ, per-channel)
+    for CNN/Conv. CNN needs calibration: pass calib=<iterable of input samples> for
+    real accuracy, or input_shape=... to auto-generate random calib (smoke-test only)."""
+    from onnxruntime.quantization import quantize_dynamic, quantize_static, QuantType, QuantFormat
+    import onnxruntime as ort
     dst=dst or src.replace(".onnx","_int8.onnx")
     a=audit(src)
     if a["is_cnn"]:
-        return None, "CNN/Conv model: needs STATIC quantization (calibration set). Run with a calib loader."
+        iname=ort.InferenceSession(src,providers=["CPUExecutionProvider"]).get_inputs()[0].name
+        synthetic=False
+        if calib is None:
+            if input_shape is None:
+                return None,"CNN/Conv: static quant needs calib=<samples> or input_shape=... to calibrate."
+            calib=[np.random.randn(*input_shape).astype(np.float32) for _ in range(20)]
+            synthetic=True
+        src_q=src  # pre-process (shape inference + graph opt) -> better static quant
+        try:
+            from onnxruntime.quantization.shape_inference import quant_pre_process
+            pp=src.replace(".onnx","_pp.onnx"); quant_pre_process(src,pp); src_q=pp
+        except Exception: pass
+        quantize_static(src_q,dst,_calib_reader(iname,calib),
+                        quant_format=QuantFormat.QDQ,weight_type=QuantType.QInt8,
+                        activation_type=QuantType.QUInt8,per_channel=True)
+        note="static INT8 QDQ per-channel (Conv/CNN)"
+        if synthetic: note+=" [WARN: RANDOM calib = smoke-test only; pass real images for true accuracy]"
+        return dst,note
     quantize_dynamic(src,dst,weight_type=QuantType.QInt8)
     return dst, "dynamic INT8 (MatMul/Gemm weights)"
 
@@ -44,9 +75,9 @@ def benchmark(src,dst,shape,n=100):
     return {"fp_ms":fp_ms,"q_ms":q_ms,"speedup":fp_ms/q_ms,"top1_agree":ag/30,"corr":float(np.mean(co)),
             "fp_mb":os.path.getsize(src)/1e6,"q_mb":os.path.getsize(dst)/1e6}
 
-def optimize(src, input_shape=(1,784)):
-    a=audit(src); print(f"[audit] {_human(a['params'])} params, {a['fp32_mb']:.2f}MB FP32, ops={a['heavy']}")
-    dst,method=quantize(src)
+def optimize(src, input_shape=(1,784), calib=None):
+    a=audit(src); print(f"[audit] {_human(a['params'])} params, {a['fp32_mb']:.2f}MB FP32, ops={a['heavy']}, cnn={a['is_cnn']}")
+    dst,method=quantize(src,input_shape=input_shape,calib=calib)
     if dst is None: print(f"[skip] {method}"); return
     b=benchmark(src,dst,input_shape)
     print(f"[result] size {b['fp_mb']:.3f}->{b['q_mb']:.3f}MB ({100*(1-b['q_mb']/b['fp_mb']):.0f}% smaller) | "
