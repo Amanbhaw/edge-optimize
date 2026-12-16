@@ -52,20 +52,31 @@ def quantize(src,dst=None,calib=None,input_shape=None):
             if input_shape is None:
                 return None,"CNN/Conv: static quant needs calib=<samples> or input_shape=... to calibrate."
             calib=[np.random.randn(*input_shape).astype(np.float32) for _ in range(20)]; synthetic=True
-        src_q=src; pp=None  # pre-process (shape inference + graph opt) -> better static quant
+        # per-channel QDQ needs opset>=13; older models -> upgrade, else fall back to per-tensor (still valid)
+        per_ch=True; base=src; up=None
+        m0=onnx.load(src)
+        opv=max([i.version for i in m0.opset_import if i.domain in ("","ai.onnx")], default=13)
+        if opv<13:
+            try:
+                from onnx import version_converter
+                up=src.replace(".onnx","_op13.onnx"); onnx.save(version_converter.convert_version(m0,13),up); base=up
+            except Exception: per_ch=False
+        src_q=base; pp=None  # pre-process (shape inference + graph opt) -> better static quant
         try:
             from onnxruntime.quantization.shape_inference import quant_pre_process
-            tmp=src.replace(".onnx","_pp.onnx"); quant_pre_process(src,tmp); src_q=pp=tmp
+            tmp=src.replace(".onnx","_pp.onnx"); quant_pre_process(base,tmp); src_q=pp=tmp
         except Exception: pp=None
         try:
             quantize_static(src_q,dst,_calib_reader(iname,calib),
                             quant_format=QuantFormat.QDQ,weight_type=QuantType.QInt8,
-                            activation_type=QuantType.QUInt8,per_channel=True)
+                            activation_type=QuantType.QUInt8,per_channel=per_ch)
         finally:
-            if pp and os.path.exists(pp):
-                try: os.remove(pp)
-                except OSError: pass
-        note="static INT8 QDQ per-channel (Conv/CNN)"
+            for t in (pp,up):
+                if t and os.path.exists(t):
+                    try: os.remove(t)
+                    except OSError: pass
+        note=f"static INT8 QDQ {'per-channel' if per_ch else 'per-tensor'} (Conv/CNN)"
+        if opv<13 and per_ch: note+=f" [opset {opv}->13]"
         if synthetic: note+=" [WARN: RANDOM calib = smoke-test only; pass real images for true accuracy]"
         return dst,note
     quantize_dynamic(src,dst,weight_type=QuantType.QInt8)
@@ -135,11 +146,25 @@ def _save_report(src,dst,method,b):
         f.write(f"| output correlation | - | {rep['output_correlation']} |\n")
     return jp,mp
 
+def _ort_loadable(src):
+    """True if ONNX Runtime can load the model; else (False, reason). Catches custom/plugin ops."""
+    import onnxruntime as ort
+    try:
+        ort.InferenceSession(src,providers=["CPUExecutionProvider"]); return True,None
+    except Exception as e:
+        msg=str(e)
+        import re; m=re.search(r"([A-Za-z0-9_]+)\(-?\d*\) is not a registered", msg)
+        op=m.group(1) if m else "a custom/plugin op"
+        return False,(f"model uses {op} that ONNX Runtime cannot run (e.g. a TensorRT plugin). "
+                      "Deploy it via TensorRT, or re-export the model without the plugin (e.g. without embedded NMS).")
+
 def optimize(src, input_shape=None, calib=None, mode="int8", report=True):
     """One command: audit -> optimize (int8|fp16|fuse) -> measured benchmark -> saved report."""
     a=audit(src)
     if input_shape is None: input_shape=infer_shape(src) or (1,784)
     print(f"[audit] {_human(a['params'])} params, {a['fp32_mb']:.2f}MB FP32, ops={a['heavy']}, cnn={a['is_cnn']}, shape={input_shape}")
+    ok,why=_ort_loadable(src)
+    if not ok: print(f"[skip] {why}"); return
     if   mode=="fuse": dst,method=fuse(src)
     elif mode=="fp16": dst,method=to_fp16(src)
     else:              dst,method=quantize(src,input_shape=input_shape,calib=calib)
