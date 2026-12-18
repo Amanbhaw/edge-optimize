@@ -177,7 +177,11 @@ def benchmark(src,dst,shape=None,n=100,images=None):
         return (time.time()-t)/n*1000
     fp_ms=timeit(sf); q_ms=timeit(sq)
     full=[]; sig=[]; ag=0; k=0
-    feeds=([{iname:np.asarray(x,dtype=np.float32)} for x in images] if images is not None
+    def _img_feed(x):
+        f=_rand_feed(sf,shape)                      # fill every input (multi-input safe)
+        f[iname]=np.asarray(x,dtype=np.float32)     # override the primary input with the real image
+        return f
+    feeds=([_img_feed(x) for x in images] if images is not None
            else [_rand_feed(sf,shape) for _ in range(20)])
     for f in feeds:
         aa=sf.run(None,f)[0]; bb=sq.run(None,f)[0]
