@@ -1,7 +1,9 @@
 # edge-optimize-onnx
-One command to make a model edge-ready: **audit + INT8/FP16/fuse + a real accuracy gate that refuses to ship a blind model**.
+One command to make a model edge-ready: **audit + INT8/FP16/fuse + an honest FP32-fidelity gate that refuses to ship a collapsed model**.
 
-Naive full-model INT8 silently destroys detector heads (YOLO mAP -> 0) while size/speed look great. This tool keeps the detection head in full precision, calibrates against outliers, and **measures accuracy on your own footage — then refuses to pass a collapsed model.**
+Naive full-model INT8 silently destroys detector heads (YOLO mAP -> 0) while size/speed look great. This tool keeps the detection head in full precision, calibrates against outliers, and **measures how faithfully the optimized model reproduces the FP32 model's outputs on your own footage — then refuses to pass a collapsed model.**
+
+> **Honest scope.** The gate measures *fidelity to the FP32 model* (output + top-1% signal correlation), i.e. whether quantization changed the outputs — it is **not** a ground-truth mAP/top-1 check against labels. Validate task accuracy on your own labelled set. Latency is timed on the best available ONNX Runtime provider; a **CPU number does not predict a TensorRT/Jetson GPU** target (INT8 often runs *slower* on x86 CPU). `fuse` is ONNX Runtime graph optimization (operator fusion + const-fold), **not** custom kernels; there is no INT4/pruning here.
 
 ```bash
 pip install edge-optimize-onnx
@@ -20,6 +22,16 @@ edge-optimize yolo.onnx --calib ./calib --head-hops 6 --calib-method percentile
 edge-optimize model.onnx --mode fuse
 ```
 Each run writes `*_report.json` and `*_report.md` (size, latency, top-1 agreement, correlation) — a ready client deliverable.
+
+## Measured on real YOLO11n (COCO, 128-image val)
+
+| precision | size | mAP50 | mAP50-95 | CPU p50 | GPU p50 (CUDA, GTX 1650) |
+|-----------|------|-------|----------|---------|--------------------------|
+| FP32 | 10.70 MB | 0.676 | 0.508 | 55 ms | 9.3 ms |
+| FP16 | 5.41 MB | 0.677 | 0.507 | 50 ms | 21.7 ms |
+| INT8 | 3.34 MB | 0.564 | 0.415 | 30 ms | 18.1 ms |
+
+Takeaways (measured, not claimed): **FP16 is lossless at half the size.** **INT8** is smallest and fastest *on CPU* but costs ~17% mAP here — a post-training-quantization floor on a compact 2.6M-param model (calibration method, mixed precision, bias-correction and outlier-clipping were all tried and none recover it; only QAT does). And the quant **speedup is hardware-dependent**: on a GTX 1650 (no tensor cores) via ONNX Runtime, FP32 is actually fastest and FP16/INT8 are slower — the INT8 GPU win needs TensorRT (`trtexec --int8`, DP4A/Tensor Cores). Always measure on your own target.
 
 Or from Python:
 

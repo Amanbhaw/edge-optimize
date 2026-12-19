@@ -1,10 +1,16 @@
 """edge-optimize — one-command ONNX model optimizer (audit + quantize/fuse/fp16 + measured report).
-Honest: measured before/after on REAL data. CNN uses static INT8 (calibration); MLP/transformer dynamic.
-Mixed precision keeps sensitive detection heads in full precision. A task-aware accuracy gate refuses
-to emit a model whose high-signal (detection) activations collapse. Optional graph fusion and FP16."""
+What it does: CNN/Conv -> static INT8 QDQ per-channel (calibration); MLP/transformer -> dynamic INT8;
+optional FP16; `fuse` = ONNX Runtime graph optimization (operator fusion + const-fold) — NOT custom kernels,
+there is no INT4/pruning here. Mixed precision keeps the sensitive detection head in full precision.
+HONEST on the gate: it measures FIDELITY to the FP32 model (output correlation + top-1% signal correlation),
+i.e. whether quantization changed the outputs — NOT ground-truth mAP/top-1 against labels. Validate task
+accuracy on your own labelled set. Latency is measured on the best available provider; a CPU number does
+NOT predict a TensorRT/Jetson GPU target."""
 import os, time, json, numpy as np, onnx
 from onnx import numpy_helper
 from collections import Counter
+
+__version__ = "0.7.0"
 
 def _human(n):
     for u in ["","K","M","B"]:
@@ -55,7 +61,7 @@ def _calib_reader(input_name, samples):
             return None if x is None else {input_name:np.asarray(x,dtype=np.float32)}
     return _R()
 
-def quantize(src,dst=None,calib=None,input_shape=None,exclude_head=True,head_hops=2,calib_method="percentile"):
+def quantize(src,dst=None,calib=None,input_shape=None,exclude_head=True,head_hops=6,calib_method="percentile"):
     """Dynamic INT8 for MLP/transformer (MatMul/Gemm); STATIC INT8 (QDQ, per-channel) for CNN/Conv.
     exclude_head keeps the output-adjacent layers (detection/regression head) in full precision —
     naive full-model INT8 destroys detector heads (mAP -> 0). calib_method: 'percentile' (99.99, clips
@@ -73,6 +79,10 @@ def quantize(src,dst=None,calib=None,input_shape=None,exclude_head=True,head_hop
             if input_shape is None:
                 return None,"CNN/Conv: static quant needs calib=<samples> or input_shape=... to calibrate."
             calib=[np.random.randn(*input_shape).astype(np.float32) for _ in range(20)]; synthetic=True
+        # cap calibration set: percentile/entropy build a per-tensor histogram per image, so hundreds
+        # of 1280-px images take minutes. ~64 evenly-sampled images calibrate just as well, far faster.
+        if isinstance(calib,(list,tuple)) and len(calib)>64:
+            step=max(1,len(calib)//64); calib=list(calib)[::step][:64]
         per_ch=True; base=src; up=None  # per-channel QDQ needs opset>=13
         m0=onnx.load(src)
         opv=max([i.version for i in m0.opset_import if i.domain in ("","ai.onnx")], default=13)
@@ -163,19 +173,40 @@ def _signal_corr(a,b,pct=99.0):
     if m.sum()<2: return _corr(a,b)
     return _corr(a[m],b[m])
 
-def benchmark(src,dst,shape=None,n=100,images=None):
-    """Timing + accuracy. If `images` (real inputs) given, accuracy is measured on them (not random):
-    full correlation AND signal correlation (top-1% activations), which catches detector collapse."""
+def _pick_providers():
+    """Benchmark on the best available provider so the number reflects the real target.
+    On a Jetson/GPU box this is CUDA/TensorRT; a CPU-only number does NOT predict GPU/Jetson."""
     import onnxruntime as ort
-    sf=ort.InferenceSession(src,providers=["CPUExecutionProvider"])
-    sq=ort.InferenceSession(dst,providers=["CPUExecutionProvider"])
+    avail=ort.get_available_providers()
+    for p in ("TensorrtExecutionProvider","CUDAExecutionProvider"):
+        if p in avail: return [p,"CPUExecutionProvider"], p
+    return ["CPUExecutionProvider"], "CPUExecutionProvider"
+
+def _is_classifier_output(a):
+    """True only for classifier-shaped logits [N, C] (small C). top-1 agreement is meaningless
+    for detector/segmentation outputs (e.g. YOLO [1,84,8400]), so we skip it there."""
+    return a.ndim==2 and a.shape[0]>=1 and 1<a.shape[1]<=100000
+
+def benchmark(src,dst,shape=None,n=100,images=None):
+    """Timing (median + p95, warmed up, on the best available provider) and FIDELITY vs FP32.
+    NOTE: this measures how faithfully the optimized model reproduces the FP32 model's outputs
+    (correlation + top-1% signal correlation), NOT ground-truth accuracy. For a real accuracy
+    number (mAP / top-1 vs labels) validate on your own labelled set."""
+    import onnxruntime as ort, statistics
+    provs,prov=_pick_providers()
+    sf=ort.InferenceSession(src,providers=provs); sq=ort.InferenceSession(dst,providers=provs)
+    prov=sf.get_providers()[0]   # the provider ORT ACTUALLY used — TensorRT/CUDA may silently fall back to CPU
     iname=sf.get_inputs()[0].name
     def timeit(s):
-        f=_rand_feed(s,shape); s.run(None,f)
-        t=time.time()
-        for _ in range(n): s.run(None,f)
-        return (time.time()-t)/n*1000
-    fp_ms=timeit(sf); q_ms=timeit(sq)
+        f=_rand_feed(s,shape)
+        for _ in range(5): s.run(None,f)                       # warmup
+        ts=[]
+        for _ in range(max(n,30)):
+            t=time.perf_counter(); s.run(None,f); ts.append((time.perf_counter()-t)*1000)
+        ts.sort()
+        p50=statistics.median(ts); p95=ts[min(len(ts)-1,int(len(ts)*0.95))]
+        return statistics.mean(ts),p50,p95
+    fp_ms,fp_p50,fp_p95=timeit(sf); q_ms,q_p50,q_p95=timeit(sq)
     full=[]; sig=[]; ag=0; k=0
     def _img_feed(x):
         f=_rand_feed(sf,shape)                      # fill every input (multi-input safe)
@@ -186,33 +217,43 @@ def benchmark(src,dst,shape=None,n=100,images=None):
     for f in feeds:
         aa=sf.run(None,f)[0]; bb=sq.run(None,f)[0]
         full.append(_corr(aa,bb)); sig.append(_signal_corr(aa,bb))
-        ag+=int(aa.argmax()==bb.argmax()); k+=1
-    return {"fp_ms":fp_ms,"q_ms":q_ms,"speedup":(fp_ms/q_ms if q_ms else 0.0),
-            "top1_agree":ag/max(k,1),"corr":float(np.mean(full)),"signal_corr":float(np.mean(sig)),
+        if _is_classifier_output(aa): ag+=int(aa.argmax()==bb.argmax()); k+=1
+    return {"provider":prov,"fp_ms":fp_ms,"q_ms":q_ms,"fp_p50":fp_p50,"q_p50":q_p50,
+            "fp_p95":fp_p95,"q_p95":q_p95,"speedup":(fp_p50/q_p50 if q_p50 else 0.0),
+            "top1_agree":(ag/k if k else None),"corr":float(np.mean(full)),"signal_corr":float(np.mean(sig)),
             "on_real":images is not None,
             "fp_mb":os.path.getsize(src)/1e6,"q_mb":os.path.getsize(dst)/1e6}
 
 def _save_report(src,dst,method,b,verdict):
     rep={"model":os.path.basename(src),"optimized":os.path.basename(dst),"method":method,
-         "verdict":verdict,"accuracy_on":"real images" if b.get("on_real") else "random inputs",
+         "verdict":verdict,"provider":b.get("provider"),
+         "fidelity_measured_on":"real images" if b.get("on_real") else "random inputs (smoke-test)",
          "size_mb":{"fp32":round(b["fp_mb"],3),"optimized":round(b["q_mb"],3)},
          "size_reduction_pct":round(100*(1-b["q_mb"]/b["fp_mb"]),1) if b["fp_mb"] else 0,
          "speedup_x":round(b["speedup"],2),
-         "output_correlation":round(b["corr"],4),"signal_correlation":round(b["signal_corr"],4),
-         "latency_ms":{"fp32":round(b["fp_ms"],3),"optimized":round(b["q_ms"],3)},
+         "fidelity_correlation":round(b["corr"],4),"signal_correlation":round(b["signal_corr"],4),
+         "top1_agreement":(round(b["top1_agree"],4) if b.get("top1_agree") is not None else None),
+         "latency_ms_p50":{"fp32":round(b["fp_p50"],3),"optimized":round(b["q_p50"],3)},
+         "latency_ms_p95":{"fp32":round(b["fp_p95"],3),"optimized":round(b["q_p95"],3)},
          "generated":time.strftime("%Y-%m-%d %H:%M:%S")}
     jp=dst.replace(".onnx","_report.json"); open(jp,"w").write(json.dumps(rep,indent=2))
     mp=dst.replace(".onnx","_report.md")
     with open(mp,"w") as f:
         f.write(f"# edge-optimize report: {rep['model']}\n\nMethod: **{method}**  \n")
-        f.write(f"Verdict: **{verdict}**  (accuracy measured on {rep['accuracy_on']})  \nGenerated: {rep['generated']}\n\n")
+        f.write(f"Verdict: **{verdict}**  \nFidelity measured on: {rep['fidelity_measured_on']}  \n")
+        f.write(f"Timed on: **{rep['provider']}**  \nGenerated: {rep['generated']}\n\n")
         f.write("| metric | FP32 | optimized |\n|---|---|---|\n")
         f.write(f"| size (MB) | {rep['size_mb']['fp32']} | {rep['size_mb']['optimized']} ({rep['size_reduction_pct']}% smaller) |\n")
-        f.write(f"| latency (ms) | {rep['latency_ms']['fp32']} | {rep['latency_ms']['optimized']} ({rep['speedup_x']}x) |\n")
-        f.write(f"| output correlation | - | {rep['output_correlation']} |\n")
-        f.write(f"| **signal correlation** (top-1%) | - | **{rep['signal_correlation']}** |\n\n")
-        f.write("> Signal correlation is the honest gate: it compares the high-activation (detection)\n"
-                "> signal, not the background. For detectors, confirm task mAP on your own labelled set.\n")
+        f.write(f"| latency p50 (ms) | {rep['latency_ms_p50']['fp32']} | {rep['latency_ms_p50']['optimized']} ({rep['speedup_x']}x) |\n")
+        f.write(f"| latency p95 (ms) | {rep['latency_ms_p95']['fp32']} | {rep['latency_ms_p95']['optimized']} |\n")
+        f.write(f"| fidelity correlation vs FP32 | - | {rep['fidelity_correlation']} |\n")
+        f.write(f"| **signal correlation** (top-1%) | - | **{rep['signal_correlation']}** |\n")
+        if rep['top1_agreement'] is not None:
+            f.write(f"| top-1 agreement (classifier) | - | {rep['top1_agreement']} |\n")
+        f.write("\n> **Fidelity, not ground-truth accuracy.** Signal/fidelity correlation compares the\n"
+                "> optimized model's outputs to the FP32 model's — it does NOT measure mAP/top-1 against\n"
+                "> labels. Validate task accuracy on your own labelled set.\n"
+                "> Latency is on the provider above; a CPU figure does NOT predict a TensorRT/Jetson GPU target.\n")
     return jp,mp
 
 def _ort_loadable(src):
@@ -241,14 +282,19 @@ def export_pt(src, imgsz=640, opset=13):
     return p
 
 def optimize(src, input_shape=None, calib=None, mode="int8", report=True, gate=0.90,
-             exclude_head=True, head_hops=2, calib_method="percentile"):
+             exclude_head=True, head_hops=6, calib_method="percentile"):
     """One command: audit -> optimize -> measured benchmark -> accuracy GATE -> saved report.
     gate: minimum signal-correlation to PASS (detectors collapse silently under naive INT8).
     head_hops: how many layers before the output to keep in full precision (YOLO DFL needs ~6).
     calib_method: 'percentile' (clips outliers), 'entropy', or 'minmax'.
     A YOLOv8/9/11 .pt is auto-exported to ONNX first."""
+    if not os.path.isfile(src):
+        print(f"[error] model file not found: {src}"); return None
     if str(src).lower().endswith(".pt"): src=export_pt(src)
-    a=audit(src)
+    try:
+        a=audit(src)
+    except Exception as e:
+        print(f"[error] could not read ONNX model '{src}': {str(e)[:120]}"); return None
     if input_shape is None: input_shape=infer_shape(src) or (1,784)
     print(f"[audit] {_human(a['params'])} params, {a['fp32_mb']:.2f}MB FP32, ops={a['heavy']}, "
           f"cnn={a['is_cnn']}, outputs={a['n_outputs']}, shape={input_shape}")
@@ -268,11 +314,11 @@ def optimize(src, input_shape=None, calib=None, mode="int8", report=True, gate=0
             if d is None: print(f"[auto] {mm:5s}: skip ({meth})"); continue
             bb=benchmark(src,d,input_shape,images=imgs)
             ok=bb["signal_corr"]>=gate
-            print(f"[auto] {mm:5s}: {bb['speedup']:.2f}x | {bb['q_mb']:.1f}MB | "
-                  f"signal {bb['signal_corr']:.4f} | gate {'PASS' if ok else 'FAIL'}")
+            print(f"[auto] {mm:5s}: {bb['speedup']:.2f}x @ {bb['provider'].replace('ExecutionProvider','')} | "
+                  f"{bb['q_mb']:.1f}MB | fidelity {bb['signal_corr']:.4f} | gate {'PASS' if ok else 'FAIL'}")
             if ok: cands.append((mm,d,meth,bb))
         if not cands:
-            print("[auto] no variant kept accuracy above the gate — keep FP32 or compile with TensorRT."); return
+            print("[auto] no variant kept fidelity above the gate — keep FP32 or compile with TensorRT."); return
         cands.sort(key=lambda c:-c[3]["speedup"])
         mode,dst,method,b=cands[0]
         print(f"[auto] FASTEST safe variant: {mode} — {b['speedup']:.2f}x, {b['q_mb']:.1f}MB "
@@ -281,38 +327,69 @@ def optimize(src, input_shape=None, calib=None, mode="int8", report=True, gate=0
         dst,method=_build(mode)
         if dst is None: print(f"[skip] {method}"); return
         b=benchmark(src,dst,input_shape,images=imgs)
-    verdict = "PASS" if b["signal_corr"]>=gate else "FAIL — accuracy collapsed (do NOT ship)"
-    print(f"[result] size {b['fp_mb']:.2f}->{b['q_mb']:.2f}MB ({100*(1-b['q_mb']/b['fp_mb']):.0f}% smaller) | "
-          f"{b['speedup']:.2f}x | corr {b['corr']:.4f} | signal {b['signal_corr']:.4f} | {method}")
-    print(f"[gate] {verdict}  (signal-corr {b['signal_corr']:.3f} vs threshold {gate}; accuracy on "
-          f"{'REAL images' if b['on_real'] else 'random inputs — pass calib for a real gate'})")
-    if verdict.startswith("FAIL"):
-        print("[hint] detector head INT8-sensitive. Try: --head-hops 6, --calib-method percentile, "
-              "mode='fp16', or compile this mixed-precision model with TensorRT (trtexec) for Jetson.")
-    print(f"[output] {dst}")
+    prov=b["provider"]; pct=100*(1-b['q_mb']/b['fp_mb']) if b['fp_mb'] else 0
+    print(f"[result] size {b['fp_mb']:.2f}->{b['q_mb']:.2f}MB ({pct:.0f}% smaller) | "
+          f"{b['speedup']:.2f}x @ {prov.replace('ExecutionProvider','')} "
+          f"(p50 {b['fp_p50']:.2f}->{b['q_p50']:.2f}ms, p95 {b['fp_p95']:.2f}->{b['q_p95']:.2f}ms) | "
+          f"fidelity corr {b['corr']:.4f} / signal {b['signal_corr']:.4f} | {method}")
+    if prov=="CPUExecutionProvider":
+        print("[note] timed on CPU — INT8 accelerates on TensorRT/Jetson/ARM, NOT x86 CPU (can be slower here); "
+              "this does not predict your GPU/Jetson target. Compile with trtexec for the real figure.")
+    if b["top1_agree"] is not None:
+        print(f"[top1] FP32-vs-optimized top-1 agreement: {b['top1_agree']*100:.1f}% (classifier output)")
+    # Gate = FIDELITY to the FP32 model (not ground-truth accuracy), and only meaningful on REAL data.
+    if not b["on_real"]:
+        verdict="UNVERIFIED — random calibration; fidelity NOT validated (pass real --calib)"; shippable=False
+    elif b["signal_corr"]>=gate:
+        verdict="PASS — high fidelity to FP32 (fidelity, NOT a ground-truth accuracy check)"; shippable=True
+    else:
+        verdict="FAIL — output fidelity collapsed vs FP32 (do NOT ship)"; shippable=False
+    b["verdict"]=verdict; b["passed"]=shippable
+    print(f"[gate] {verdict}  (signal-corr {b['signal_corr']:.3f} vs threshold {gate})")
+    print("[gate] NOTE: measures fidelity to FP32, not mAP/top-1 on labels — validate task accuracy on your own set.")
     if report:
         jp,mp=_save_report(src,dst,method,b,verdict); print(f"[report] {jp}\n[report] {mp}")
+    if verdict.startswith("FAIL"):
+        print("[hint] detector head sensitive. Try: --head-hops 6, --calib-method percentile, mode=fp16, "
+              "or compile this mixed-precision model with TensorRT (trtexec) for Jetson.")
+        try: os.remove(dst)                                    # do NOT leave a collapsed model on disk
+        except OSError: pass
+        print(f"[discarded] {dst} — FAILED the fidelity gate, not written. "
+              f"Fix calibration/--head-hops, or pass --gate 0 to force-keep it.")
+        return None,b
+    if not shippable:                                          # UNVERIFIED (random calib): kept, but not production-verified
+        print(f"[output] {dst}  (smoke-test only — NOT accuracy-verified; pass real --calib)")
+        return None,b
+    print(f"[output] {dst}")
     return dst,b
 
 def _cli(argv=None):
-    """edge-optimize model.onnx [--shape ..] [--calib DIR] [--mode int8|fp16|fuse] [--gate 0.9] [--quant-head]"""
-    import argparse, glob
+    """edge-optimize MODEL [--shape ..] [--calib DIR] [--mode int8|fp16|fuse|auto] [--gate 0.9] [--head-hops N]
+    Exit: 0 PASS (fidelity-verified) | 2 could not optimize (bad/unsupported file) | 3 FAILED gate |
+    4 UNVERIFIED (random calib). Non-zero exits make it CI-safe."""
+    import argparse, glob, sys
     p=argparse.ArgumentParser(prog="edge-optimize",
-        description="One-command ONNX optimizer: audit + INT8/FP16/fuse + REAL accuracy gate.")
+        description="One-command ONNX optimizer: audit + INT8/FP16/fuse + an honest FP32-fidelity gate.")
     p.add_argument("model", help="path to the .onnx model (a YOLOv8/9/11 .pt is auto-exported first)")
     p.add_argument("--shape", default=None, help="input shape e.g. 1,3,640,640 (auto-detected if omitted)")
-    p.add_argument("--calib", default=None, help="dir of .npy real samples (calibration + real accuracy gate)")
+    p.add_argument("--calib", default=None, help="dir of .npy real samples (calibration + the fidelity gate)")
     p.add_argument("--mode", default="int8", choices=["int8","fp16","fuse","auto"],
         help="auto = build int8/fp16/fuse, measure, and keep the fastest that passes the gate")
-    p.add_argument("--gate", type=float, default=0.90, help="min signal-correlation to PASS (default 0.90)")
-    p.add_argument("--head-hops", type=int, default=2, help="layers before output kept FP32 (YOLO DFL: 6)")
+    p.add_argument("--gate", type=float, default=0.90, help="min FP32-fidelity signal-correlation to PASS (default 0.90)")
+    p.add_argument("--head-hops", type=int, default=6, help="layers before output kept FP32 (YOLO DFL needs ~6; default 6)")
     p.add_argument("--calib-method", default="percentile", choices=["percentile","entropy","minmax"],
         help="activation calibration; percentile (default) clips outliers like glare")
     p.add_argument("--quant-head", action="store_true", help="also quantize the detection head (smaller, risky)")
     p.add_argument("--no-report", action="store_true")
     a=p.parse_args(argv)
+    if not os.path.isfile(a.model):
+        p.error(f"model file not found: {a.model}")            # clean message + exit 2, no traceback
     shape=tuple(int(x) for x in a.shape.split(",")) if a.shape else None
     calib=[np.load(f) for f in sorted(glob.glob(os.path.join(a.calib,"*.npy")))] if a.calib else None
     if a.calib and not calib: print(f"[warn] no .npy files in {a.calib}; using random calib (smoke-test)")
-    optimize(a.model, input_shape=shape, calib=calib or None, mode=a.mode, report=not a.no_report,
-             gate=a.gate, exclude_head=not a.quant_head, head_hops=a.head_hops, calib_method=a.calib_method)
+    res=optimize(a.model, input_shape=shape, calib=calib or None, mode=a.mode, report=not a.no_report,
+                 gate=a.gate, exclude_head=not a.quant_head, head_hops=a.head_hops, calib_method=a.calib_method)
+    if res is None: sys.exit(2)                                 # could not optimize (unsupported/skip/read error)
+    dst,b=res
+    if dst is not None: sys.exit(0)                             # PASS, fidelity-verified, file written
+    sys.exit(3 if b.get("on_real") else 4)                      # 3 = FAILED gate; 4 = UNVERIFIED (random calib)
