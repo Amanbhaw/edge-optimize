@@ -1,16 +1,20 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=64", "wheel"]
 build-backend = "setuptools.build_meta"
 [project]
 name = "edge-optimize-onnx"
-version = "0.5.1"
-description = "One-command ONNX/YOLO optimizer: INT8/FP16/fuse + mixed-precision head + real accuracy gate that refuses to ship a blind model."
+version = "0.7.0"
+description = "One-command ONNX/YOLO optimizer: INT8/FP16/fuse + mixed-precision head + an honest FP32-fidelity gate that refuses to ship a collapsed model."
 readme = "README.md"
 requires-python = ">=3.8"
 license = {text = "AGPL-3.0-or-later"}
 authors = [{name = "Aman Bhawsar"}]
 keywords = ["onnx","quantization","edge","inference","optimization","int8","jetson"]
-dependencies = ["onnx","onnxruntime","numpy"]
+dependencies = ["onnx","onnxruntime","numpy","onnxconverter-common"]
+[project.optional-dependencies]
+pt = ["ultralytics"]
+dev = ["pytest>=7.0"]
+eval = ["pycocotools>=2.0"]
 [project.scripts]
 edge-optimize = "edge_optimize:_cli"
 [tool.setuptools.packages.find]
