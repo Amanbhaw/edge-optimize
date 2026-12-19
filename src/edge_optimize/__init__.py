@@ -10,7 +10,7 @@ import os, time, json, numpy as np, onnx
 from onnx import numpy_helper
 from collections import Counter
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 
 def _human(n):
     for u in ["","K","M","B"]:
@@ -33,6 +33,14 @@ def infer_shape(path):
     dims=ins[0].type.tensor_type.shape.dim
     shp=[(d.dim_value if d.dim_value>0 else 1) for d in dims]
     return tuple(shp) if shp else None
+
+def _has_dynamic_input(path):
+    """True if the primary input has any dynamic/symbolic dim. A dynamic H/W model with no
+    explicit --shape benchmarks at an auto-filled 1x..x1 and the LATENCY is meaningless."""
+    m=onnx.load(path); inits={t.name for t in m.graph.initializer}
+    ins=[i for i in m.graph.input if i.name not in inits]
+    if not ins: return False
+    return any((d.dim_value or 0)<=0 for d in ins[0].type.tensor_type.shape.dim)
 
 def head_nodes(path, hops=2):
     """Node names feeding the graph outputs within `hops` layers — the sensitive head
@@ -295,7 +303,12 @@ def optimize(src, input_shape=None, calib=None, mode="int8", report=True, gate=0
         a=audit(src)
     except Exception as e:
         print(f"[error] could not read ONNX model '{src}': {str(e)[:120]}"); return None
-    if input_shape is None: input_shape=infer_shape(src) or (1,784)
+    if input_shape is None:
+        if _has_dynamic_input(src):
+            print("[warn] model has a dynamic input dim and no --shape given; benchmark shape is "
+                  "auto-filled (dynamic dims->1) so the LATENCY will be meaningless. "
+                  "Pass --shape (e.g. 1,3,640,640) for a real number.")
+        input_shape=infer_shape(src) or (1,784)
     print(f"[audit] {_human(a['params'])} params, {a['fp32_mb']:.2f}MB FP32, ops={a['heavy']}, "
           f"cnn={a['is_cnn']}, outputs={a['n_outputs']}, shape={input_shape}")
     ok,why=_ort_loadable(src)

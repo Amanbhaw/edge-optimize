@@ -33,6 +33,8 @@ Each run writes `*_report.json` and `*_report.md` (size, latency, top-1 agreemen
 
 Takeaways (measured, not claimed): **FP16 is lossless at half the size.** **INT8** is smallest and fastest *on CPU* but costs ~17% mAP here — a post-training-quantization floor on a compact 2.6M-param model (calibration method, mixed precision, bias-correction and outlier-clipping were all tried and none recover it; only QAT does). And the quant **speedup is hardware-dependent**: on a GTX 1650 (no tensor cores) via ONNX Runtime, FP32 is actually fastest and FP16/INT8 are slower — the INT8 GPU win needs TensorRT (`trtexec --int8`, DP4A/Tensor Cores). Always measure on your own target.
 
+> **Recovering the INT8 accuracy (QAT).** This package does post-training quantization only. The ~17% INT8 mAP loss is recoverable with quantization-aware training — a separate workflow that needs PyTorch, a GPU, and representative (unlabeled) images. Measured here with label-free FP32-teacher distillation (held-out COCO split): the INT8 mAP50-95 gap vs FP32 shrinks to **-2.1% (YOLO11n), -0.6% (YOLO11s), -0.2% (YOLO11m)**, i.e. essentially FP32-level, with the result exported to a validated deployable QDQ ONNX. QAT is not bundled here (keeps this tool dependency-light); it is available as a separate workflow/service.
+
 Or from Python:
 
 ```python
