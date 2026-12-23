@@ -35,6 +35,8 @@ Takeaways (measured, not claimed): **FP16 is lossless at half the size.** **INT8
 
 > **Recovering the INT8 accuracy (QAT).** This package does post-training quantization only. The ~17% INT8 mAP loss is recoverable with quantization-aware training — a separate workflow that needs PyTorch, a GPU, and representative (unlabeled) images. Measured here with label-free FP32-teacher distillation (held-out COCO split): the INT8 mAP50-95 gap vs FP32 shrinks to **-2.1% (YOLO11n), -0.6% (YOLO11s), -0.2% (YOLO11m)**, i.e. essentially FP32-level, with the result exported to a validated deployable QDQ ONNX. QAT is not bundled here (keeps this tool dependency-light); it is available as a separate workflow/service.
 
+> **Jetson / TensorRT (`--tensorrt`).** The default INT8 graph uses asymmetric UINT8 activations (native to x86/ARM CPUs, whose VNNI MAC is `u8 x s8`) and an INT32 bias — ONNX Runtime runs it fine, but **TensorRT 10.x rejects it**: the GPU INT8 path (DP4A/IMMA) is `s8 x s8`, so it needs symmetric INT8 (zero-point 0), and it folds the bias itself so a quantized bias breaks the engine build. Pass `--tensorrt` to emit a TensorRT-buildable QDQ: symmetric INT8 activations + FP32 bias. Costs a little activation accuracy vs the default (measured here: percentile calibration recovers most of it; the rest is a QAT job). Portability: the output is standard **QDQ-format** ONNX (not CPU-specific QOperator), so one file runs on ORT-CPU, ORT-ARM and TensorRT-GPU. Note that bit-identical output across those backends is not possible (different kernels and accumulation) — task accuracy stays consistent within measurement noise; verify the engine build and mAP on your actual Jetson with `trtexec --onnx=model_int8.onnx --int8`.
+
 Or from Python:
 
 ```python

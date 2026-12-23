@@ -10,7 +10,7 @@ import os, time, json, numpy as np, onnx
 from onnx import numpy_helper
 from collections import Counter
 
-__version__ = "0.7.1"
+__version__ = "0.8.0"
 
 def _human(n):
     for u in ["","K","M","B"]:
@@ -69,12 +69,16 @@ def _calib_reader(input_name, samples):
             return None if x is None else {input_name:np.asarray(x,dtype=np.float32)}
     return _R()
 
-def quantize(src,dst=None,calib=None,input_shape=None,exclude_head=True,head_hops=6,calib_method="percentile"):
+def quantize(src,dst=None,calib=None,input_shape=None,exclude_head=True,head_hops=6,calib_method="percentile",tensorrt=False):
     """Dynamic INT8 for MLP/transformer (MatMul/Gemm); STATIC INT8 (QDQ, per-channel) for CNN/Conv.
     exclude_head keeps the output-adjacent layers (detection/regression head) in full precision —
     naive full-model INT8 destroys detector heads (mAP -> 0). calib_method: 'percentile' (99.99, clips
     outliers like water glare so the 99% of real signal is not crushed), 'entropy', or 'minmax'.
-    Pass real images via calib for accuracy."""
+    Pass real images via calib for accuracy.
+    tensorrt=True emits a TensorRT-compatible QDQ graph: symmetric INT8 activations (zero-point 0, not
+    asymmetric UINT8) and bias left in FP32 (no bias DequantizeLinear). TensorRT 10.x rejects UINT8
+    activation QDQ and a quantized bias, so this is required to build the INT8 engine on Jetson/Orin.
+    Costs a little activation accuracy vs the default asymmetric UINT8 (measure the fidelity gate)."""
     from onnxruntime.quantization import quantize_dynamic, quantize_static, QuantType, QuantFormat, CalibrationMethod
     import onnxruntime as ort
     dst=dst or src.replace(".onnx","_int8.onnx")
@@ -107,12 +111,14 @@ def quantize(src,dst=None,calib=None,input_shape=None,exclude_head=True,head_hop
         excl=head_nodes(src_q,head_hops) if exclude_head else []
         cm={"minmax":CalibrationMethod.MinMax,"percentile":CalibrationMethod.Percentile,
             "entropy":CalibrationMethod.Entropy}.get(str(calib_method).lower(),CalibrationMethod.MinMax)
-        extra={"ActivationSymmetric":False}
+        act_type=QuantType.QInt8 if tensorrt else QuantType.QUInt8
+        extra={"ActivationSymmetric":bool(tensorrt)}
+        if tensorrt: extra["QuantizeBias"]=False  # TRT folds bias; a bias DequantizeLinear breaks the engine build
         if cm==CalibrationMethod.Percentile: extra["Percentile"]=99.99
         try:
             quantize_static(src_q,dst,_calib_reader(iname,calib),
                             quant_format=QuantFormat.QDQ,weight_type=QuantType.QInt8,
-                            activation_type=QuantType.QUInt8,per_channel=per_ch,nodes_to_exclude=excl,
+                            activation_type=act_type,per_channel=per_ch,nodes_to_exclude=excl,
                             calibrate_method=cm,extra_options=extra)
         finally:
             for t in (pp,up):
@@ -120,6 +126,7 @@ def quantize(src,dst=None,calib=None,input_shape=None,exclude_head=True,head_hop
                     try: os.remove(t)
                     except OSError: pass
         note=f"static INT8 QDQ {'per-channel' if per_ch else 'per-tensor'} ({calib_method} calib)"
+        if tensorrt: note+=" [TensorRT-compatible: symmetric INT8 acts, bias FP32]"
         if excl: note+=f" [head FP32: {len(excl)} layers kept]"
         if opv<13 and per_ch: note+=f" [opset {opv}->13]"
         if synthetic: note+=" [WARN: RANDOM calib = smoke-test only; pass real images for true accuracy]"
@@ -290,7 +297,7 @@ def export_pt(src, imgsz=640, opset=13):
     return p
 
 def optimize(src, input_shape=None, calib=None, mode="int8", report=True, gate=0.90,
-             exclude_head=True, head_hops=6, calib_method="percentile"):
+             exclude_head=True, head_hops=6, calib_method="percentile", tensorrt=False):
     """One command: audit -> optimize -> measured benchmark -> accuracy GATE -> saved report.
     gate: minimum signal-correlation to PASS (detectors collapse silently under naive INT8).
     head_hops: how many layers before the output to keep in full precision (YOLO DFL needs ~6).
@@ -317,7 +324,7 @@ def optimize(src, input_shape=None, calib=None, mode="int8", report=True, gate=0
         if   mm=="fuse": return fuse(src)
         elif mm=="fp16": return to_fp16(src)
         return quantize(src,input_shape=input_shape,calib=calib,exclude_head=exclude_head,
-                        head_hops=head_hops,calib_method=calib_method)
+                        head_hops=head_hops,calib_method=calib_method,tensorrt=tensorrt)
     imgs=calib if (calib is not None and isinstance(calib,(list,tuple))) else None
     if mode=="auto":
         # Build every variant, measure on THIS hardware, pick the fastest that passes the gate.
@@ -393,6 +400,7 @@ def _cli(argv=None):
     p.add_argument("--calib-method", default="percentile", choices=["percentile","entropy","minmax"],
         help="activation calibration; percentile (default) clips outliers like glare")
     p.add_argument("--quant-head", action="store_true", help="also quantize the detection head (smaller, risky)")
+    p.add_argument("--tensorrt", action="store_true", help="emit a TensorRT-buildable INT8 QDQ (symmetric INT8 acts + bias FP32); needed for Jetson/Orin trtexec")
     p.add_argument("--no-report", action="store_true")
     a=p.parse_args(argv)
     if not os.path.isfile(a.model):
@@ -401,7 +409,8 @@ def _cli(argv=None):
     calib=[np.load(f) for f in sorted(glob.glob(os.path.join(a.calib,"*.npy")))] if a.calib else None
     if a.calib and not calib: print(f"[warn] no .npy files in {a.calib}; using random calib (smoke-test)")
     res=optimize(a.model, input_shape=shape, calib=calib or None, mode=a.mode, report=not a.no_report,
-                 gate=a.gate, exclude_head=not a.quant_head, head_hops=a.head_hops, calib_method=a.calib_method)
+                 gate=a.gate, exclude_head=not a.quant_head, head_hops=a.head_hops, calib_method=a.calib_method,
+                 tensorrt=a.tensorrt)
     if res is None: sys.exit(2)                                 # could not optimize (unsupported/skip/read error)
     dst,b=res
     if dst is not None: sys.exit(0)                             # PASS, fidelity-verified, file written
