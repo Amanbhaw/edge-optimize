@@ -16,7 +16,7 @@ import os, time, json, numpy as np, onnx
 from onnx import numpy_helper
 from collections import Counter
 
-__version__ = "0.11.0"
+__version__ = "0.11.1"
 
 def _human(n):
     for u in ["","K","M","B"]:
@@ -443,6 +443,60 @@ def load_any(src, input_shape=None, dst=None, imgsz=640, opset=13):
                                "tf2onnx yourself (or use a SavedModel dir), then pass the .onnx.")
         subprocess.run(cmd, check=True); print(f"[tf] -> {dst}"); return dst
     raise SystemExit(f"[load] unsupported format: {src} (use .onnx, YOLO .pt, SavedModel, .h5/.keras, .tflite)")
+
+def optimization_route(model_family, runtime_target, min_cosine_gate=0.985):
+    """Measured hardware-routing policy: given model_family ('transformer'|'cnn') and
+    runtime_target ('onnxruntime'|'tensorrt'), return the precision recipe that actually holds up,
+    with the numbers that were MEASURED in this project (and expected-but-unmeasured ones flagged).
+    This exists to stop a client silently pushing, e.g., a ViT through TensorRT static INT8 (which
+    collapses). Numbers are measured on CLIP ViT-B/16 image embeds and YOLO11n/COCO unless marked
+    'expected'. 'measured_cosine' is embedding cosine vs FP32 (ReID-style) or classification fidelity.
+    Quadrature fact: with measured per-block theta~0.12 rad, >=0.985 allows only ~2 INT8 blocks on a
+    12-block ViT (theta_total=theta*sqrt(N)), i.e. no INT8 benefit -> FP16 is the sound TRT ViT path."""
+    mf=str(model_family).lower(); rt=str(runtime_target).lower()
+    if mf=="transformer":
+        if rt=="onnxruntime":
+            return {"backend":"ONNX Runtime (CPU / CUDA-EP)",
+                    "recipe":"quantize_transformer: dynamic per-token INT8 (qkv/out_proj/fc1) + fc2 weight-only MatMulNBits",
+                    "measured_cosine":"0.994 @ 3.72x (fc2_bits=8); 0.989 @ 4.39x (fc2_bits=4)",
+                    "status":"MEASURED, passes %.3f gate. Shipped default for ViT/CLIP/ReID on ORT."%min_cosine_gate}
+        return {"backend":"TensorRT 10.x (Jetson Orin / Nano)",
+                "recipe":"FP16 engine (trtexec --fp16 / builder FP16 flag) -- NOT static INT8",
+                "measured_cosine":"FP16: near-lossless (EXPECTED, on-engine cosine not measured here). "
+                                  "Static INT8 PTQ: 0.08-0.64 (MEASURED, collapses). Label-free QAT: 0.927 (MEASURED, below gate).",
+                "status":"Use FP16 (engine built in 43s, MEASURED). INT8 >=%.3f needs ~2 INT8 blocks (no benefit) "
+                         "OR full real-dataset QAT -- a training engagement, not PTQ."%min_cosine_gate}
+    # CNN / conv models
+    if rt=="tensorrt":
+        return {"backend":"TensorRT 10.x (Jetson / GPU)",
+                "recipe":"static symmetric INT8 (zero_point=0, FP32 bias) via --tensorrt",
+                "measured_cosine":"YOLO11n: FP16 lossless (MEASURED); INT8 PTQ ~-17% mAP (MEASURED, 5 methods none recover); "
+                                  "label-free LSQ-QAT recovers toward FP32 (MEASURED).",
+                "status":"INT8 real speedup needs TensorRT EP + tensor-core HW; measure mAP on the client's target."}
+    return {"backend":"ONNX Runtime (CPU / ARM)",
+            "recipe":"static INT8 (per-channel weight) QDQ",
+            "measured_cosine":"~3.2x smaller, fidelity ~0.96 (MEASURED, YOLO); FP16 2x lossless (MEASURED).",
+            "status":"CPU INT8 speedup is machine-specific (VNNI helps); benchmark on the target."}
+
+def mixed_precision_budget(block_sensitivities, min_cosine_gate=0.985, min_int8_fraction=0.70):
+    """Greedy quadrature error-budget allocator for TensorRT ViT mixed precision.
+    block_sensitivities: {block_idx: d_i} where d_i = 1 - cos(FP32, block-only-INT8), MEASURED by
+    quantizing one block at a time (see scripts). Additive model: predicted cosine ~ 1 - sum(d_i of
+    INT8 blocks). Greedily keeps the LOWEST-error blocks in INT8 until the budget (1 - gate) is spent.
+    Returns which blocks can stay INT8, the predicted cosine, and whether it is economically worth it
+    (>= min_int8_fraction of blocks in INT8). This replaces the unmeasured 'first/last block' guess:
+    sensitivity must be measured per model. If few blocks fit, the honest answer is full FP16."""
+    budget=1.0-min_cosine_gate; acc=0.0; int8=[]
+    for blk,d in sorted(block_sensitivities.items(), key=lambda kv: kv[1]):
+        if acc+d<=budget: acc+=d; int8.append(blk)
+        else: break
+    n=max(1,len(block_sensitivities)); frac=len(int8)/n
+    worth=frac>=min_int8_fraction
+    return {"int8_blocks":sorted(int8),"fp16_blocks":sorted(set(block_sensitivities)-set(int8)),
+            "predicted_cosine":round(1.0-acc,4),"int8_fraction":round(frac,3),
+            "economically_worth_int8":worth,
+            "recommendation":("mixed-precision INT8 viable" if worth
+                              else "use FULL FP16 engine -- too few blocks fit the budget, INT8 benefit lost")}
 
 def _sha256_file(path):
     import hashlib

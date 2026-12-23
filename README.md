@@ -41,6 +41,17 @@ Takeaways (measured, not claimed): **FP16 is lossless at half the size.** **INT8
 
 > **Transformer / ReID models (ViT, CLIP, BERT).** Naive static INT8 collapses a transformer embedding model (measured: CLIP ViT-B/16 image embeddings dropped to ~0.40 cosine vs FP32) because one per-tensor scale cannot cover the post-GELU and post-softmax outliers. `quantize_transformer()` auto-handles it: qkv / out_proj / fc1 go to dynamic per-token INT8, and the MLP down-projection (fc2, whose GELU-output activation carries the outliers) keeps its activation in float and compresses only its weight (weight-only n-bit). Measured on CLIP ViT-B/16 image embeddings (cosine vs FP32): `fc2_bits=8` -> 0.994 @ 3.72x, `fc2_bits=4` -> 0.989 @ 4.39x. Standard ONNX (runs on ORT / TensorRT), no custom kernels. SmoothQuant is available but off by default (measured: it did not help this model). Validate real ReID Rank-1 on your own gallery; the cosine figures are on the CLIP backbone as an architecture proxy.
 
+> **Hardware routing policy (measured — `optimization_route()` / `mixed_precision_budget()`).** Which recipe actually holds up depends on the model family *and* the runtime target. Measured on CLIP ViT-B/16 (embedding cosine vs FP32) and YOLO11n (COCO):
+>
+> | model | runtime | recipe | result |
+> |---|---|---|---|
+> | Transformer / ViT / ReID | **ONNX Runtime** (CPU/CUDA-EP) | `quantize_transformer` (dynamic per-token INT8 + fc2 weight-only) | **0.994 @ 3.72x** — passes 0.985 gate ✅ |
+> | Transformer / ViT / ReID | **TensorRT** (Jetson) | **FP16 engine** (`trtexec --fp16`) | near-lossless (FP16 expected); static INT8 PTQ collapses (measured 0.08–0.64), label-free QAT reached 0.927 (measured, below gate) |
+> | CNN / YOLO / detector | **TensorRT** | static symmetric INT8 (`--tensorrt`) | FP16 lossless; INT8 ~−17% mAP PTQ (QAT recovers) |
+> | CNN / YOLO / detector | **ONNX Runtime** | static INT8 QDQ | ~3.2x smaller, fidelity ~0.96 |
+>
+> **Why not INT8 on a TensorRT transformer?** Measured per-block quantization error on ViT-B/16 is spread across the middle blocks (block 5 is worst, d=0.075; block 8 best, d=0.011), not the first/last. By the additive quadrature budget (cosine ≈ 1 − Σ d_i of INT8 blocks), passing ≥0.985 leaves only ~1–2 of 12 blocks in INT8 — which erases the INT8 speed/size benefit. So **full FP16 is the economically sound TensorRT path for ViT/CLIP/ReID.** `mixed_precision_budget(measured_d_i)` computes this per model instead of guessing "first/last block."
+
 > **Verifiable optimization certificate.** Every run writes a tamper-evident certificate next to the output model (`<model>.cert.json` + a human-readable `.cert.txt`): SHA256 of the input model, the output model and the calibration set, the measured fidelity, the exact environment, and an integrity digest over the whole body. Anyone can re-check it with `edge-optimize --verify-cert model_int8.onnx.cert.json` — edit any number or swap the model and the hash no longer matches. It lets a client **verify** the before/after was not faked, instead of trusting a vendor's "same accuracy" claim. (This is a trust/reproducibility layer, not new math.)
 
 Or from Python:
