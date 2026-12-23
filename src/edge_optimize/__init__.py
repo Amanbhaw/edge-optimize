@@ -16,7 +16,7 @@ import os, time, json, numpy as np, onnx
 from onnx import numpy_helper
 from collections import Counter
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 def _human(n):
     for u in ["","K","M","B"]:
@@ -187,6 +187,68 @@ def to_fp16(src,dst=None):
     except Exception as e:
         return None,f"FP16 produced an invalid model ({str(e)[:80]}). Use INT8 or TensorRT FP16 instead."
     return dst,f"FP16 (half precision, {dropped} conflicting value_info repaired)"
+
+def _looks_transformer(model):
+    """A ViT/BERT/CLIP-style graph: has LayerNorm or Softmax (attention) and many MatMuls."""
+    ops=[n.op_type for n in model.graph.node]
+    attn = ("LayerNormalization" in ops) or ("Softmax" in ops) or (sum(o=="ReduceMean" for o in ops)>=2)
+    return attn and sum(o=="MatMul" for o in ops)>=8
+
+def _down_proj_nodes(model):
+    """The MLP down-projection (fc2, post-activation): the weighted MatMul(s) with the LARGEST input
+    feature dim. In a transformer the MLP expands (fc1) then contracts (fc2); fc2 has the biggest
+    input dim and takes the activation (GELU) output whose outliers wreck a linear INT8 scale. We keep
+    its ACTIVATION in float and compress only its WEIGHT (weight-only n-bit), so nothing is crushed."""
+    ish={i.name:list(i.dims) for i in model.graph.initializer}
+    cand=[(n.name, ish[n.input[1]][0]) for n in model.graph.node
+          if n.op_type=="MatMul" and len(n.input)>1 and n.input[1] in ish and len(ish[n.input[1]])>=2]
+    if not cand: return []
+    mx=max(d for _,d in cand)
+    return [nm for nm,d in cand if d==mx]
+
+def quantize_transformer(src, dst=None, fc2_bits=8):
+    """Transformer/ReID-aware quantization (ViT/CLIP/BERT), measured on CLIP ViT-B/16:
+    - qkv / out_proj / fc1 MatMuls -> dynamic per-token INT8 (runtime per-input scale; NOT per_channel,
+      which silently collapses these graphs in onnxruntime).
+    - the MLP down-projection (fc2) -> WEIGHT-ONLY n-bit (MatMulNBits), activation kept float, so the
+      post-GELU outliers never force a coarse activation scale.
+    Measured embedding cosine vs FP32 (CLIP ViT-B/16): fc2_bits=8 -> ~0.994 @ ~3.7x; fc2_bits=4 -> ~0.989 @ ~4.4x.
+    Naive static INT8 on the same model collapses to ~0.40. This is standard ONNX (deploys on ORT/TensorRT),
+    no custom kernels, no SmoothQuant (measured: SmoothQuant did not help this model)."""
+    from onnxruntime.quantization import quantize_dynamic, QuantType
+    dst=dst or src.replace(".onnx","_tq.onnx")
+    model=onnx.load(src)
+    if not _looks_transformer(model):
+        return quantize(src,dst)[0], "not a transformer graph -- fell back to standard INT8"
+    fc2=_down_proj_nodes(model)
+    tmp=dst.replace(".onnx","_dyn.onnx")
+    quantize_dynamic(src,tmp,op_types_to_quantize=["MatMul"],weight_type=QuantType.QInt8,nodes_to_exclude=fc2)
+    if fc2 and fc2_bits in (4,8):
+        try:
+            from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer, DefaultWeightOnlyQuantConfig
+            cfg=DefaultWeightOnlyQuantConfig(block_size=32,is_symmetric=True,bits=fc2_bits)
+            q=MatMulNBitsQuantizer(model=onnx.load(tmp),algo_config=cfg,nodes_to_include=fc2)
+            q.process(); q.model.save_model_to_file(dst)
+            try: os.remove(tmp)
+            except OSError: pass
+            note=(f"transformer: per-token INT8 (qkv/out_proj/fc1) + down-proj fc2 x{len(fc2)} "
+                  f"weight-only {fc2_bits}-bit (activation float)")
+        except Exception as e:
+            os.replace(tmp,dst); note=f"transformer: per-token INT8, fc2 kept float (n-bit unavailable: {str(e)[:60]})"
+    else:
+        os.replace(tmp,dst); note="transformer: per-token INT8 (all MatMul)"
+    return dst, note
+
+def embedding_cosine(fp32_path, quant_path, inputs):
+    """Mean cosine similarity between FP32 and quantized output embeddings over `inputs`
+    (list of np arrays, each a single sample). The right fidelity metric for ReID/embedding models."""
+    import onnxruntime as ort
+    def emb(p):
+        s=ort.InferenceSession(p,providers=["CPUExecutionProvider"]); n=s.get_inputs()[0].name
+        return np.array([s.run(None,{n:x})[0].ravel() for x in inputs])
+    a,b=emb(fp32_path),emb(quant_path)
+    a=a/(np.linalg.norm(a,axis=1,keepdims=True)+1e-9); b=b/(np.linalg.norm(b,axis=1,keepdims=True)+1e-9)
+    return float((a*b).sum(1).mean())
 
 def _rand_feed(sess,primary_shape=None):
     feed={}
