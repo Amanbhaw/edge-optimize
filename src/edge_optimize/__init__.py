@@ -10,7 +10,7 @@ import os, time, json, numpy as np, onnx
 from onnx import numpy_helper
 from collections import Counter
 
-__version__ = "0.9.0"
+__version__ = "0.9.1"
 
 def _human(n):
     for u in ["","K","M","B"]:
@@ -103,10 +103,17 @@ def quantize(src,dst=None,calib=None,input_shape=None,exclude_head=True,head_hop
                 from onnx import version_converter
                 up=src.replace(".onnx","_op13.onnx"); onnx.save(version_converter.convert_version(m0,13),up); base=up
             except Exception: per_ch=False
-        src_q=base; pp=None  # pre-process (shape inference + graph opt)
+        src_q=base; pp=None  # pre-process (shape inference only)
         try:
             from onnxruntime.quantization.shape_inference import quant_pre_process
-            tmp=src.replace(".onnx","_pp.onnx"); quant_pre_process(base,tmp); src_q=pp=tmp
+            import inspect as _insp2
+            ppkw={}
+            # skip the ORT optimization pass: it spins up an InferenceSession that eagerly inits the
+            # registered CUDA/TensorRT EPs, which SEGFAULTS on a GPU-less/broken-GPU host (uncatchable).
+            # Shape inference (what per-channel QDQ needs) still runs; ORT re-optimizes at load anyway.
+            if "skip_optimization" in _insp2.signature(quant_pre_process).parameters:
+                ppkw["skip_optimization"]=True
+            tmp=src.replace(".onnx","_pp.onnx"); quant_pre_process(base,tmp,**ppkw); src_q=pp=tmp
         except Exception: pp=None
         excl=head_nodes(src_q,head_hops) if exclude_head else []
         cm={"minmax":CalibrationMethod.MinMax,"percentile":CalibrationMethod.Percentile,
@@ -115,11 +122,17 @@ def quantize(src,dst=None,calib=None,input_shape=None,exclude_head=True,head_hop
         extra={"ActivationSymmetric":bool(tensorrt)}
         if tensorrt: extra["QuantizeBias"]=False  # TRT folds bias; a bias DequantizeLinear breaks the engine build
         if cm==CalibrationMethod.Percentile: extra["Percentile"]=99.99
+        qkw=dict(quant_format=QuantFormat.QDQ,weight_type=QuantType.QInt8,
+                 activation_type=act_type,per_channel=per_ch,nodes_to_exclude=excl,
+                 calibrate_method=cm,extra_options=extra)
+        # Force CPU-only calibration: ORT eagerly inits its registered CUDA/TensorRT EPs when creating
+        # the calibration session, and on a machine where the GPU is absent/broken that native init can
+        # SEGFAULT (not a catchable Python error) on a large graph. CPU calibration never touches the GPU.
+        import inspect as _insp
+        if "calibration_providers" in _insp.signature(quantize_static).parameters:
+            qkw["calibration_providers"]=["CPUExecutionProvider"]
         try:
-            quantize_static(src_q,dst,_calib_reader(iname,calib),
-                            quant_format=QuantFormat.QDQ,weight_type=QuantType.QInt8,
-                            activation_type=act_type,per_channel=per_ch,nodes_to_exclude=excl,
-                            calibrate_method=cm,extra_options=extra)
+            quantize_static(src_q,dst,_calib_reader(iname,calib),**qkw)
         finally:
             for t in (pp,up):
                 if t and os.path.exists(t):
@@ -188,13 +201,38 @@ def _signal_corr(a,b,pct=99.0):
     if m.sum()<2: return _corr(a,b)
     return _corr(a[m],b[m])
 
+_GPU_USABLE=None
+def _gpu_usable():
+    """True only if a GPU EP can ACTUALLY create a session. ORT lists CUDA/TensorRT EPs whenever it
+    was BUILT with them, and even nvidia-smi can show a device whose CUDA runtime is broken -- and
+    creating a session on such a GPU SEGFAULTS the process (uncatchable, below Python). So we probe
+    in a CHILD process: if it crashes or errors, the child dies, not us, and we fall back to CPU.
+    Cached (the probe spawns a subprocess), so it runs at most once per process."""
+    global _GPU_USABLE
+    if _GPU_USABLE is not None: return _GPU_USABLE
+    import subprocess, sys
+    probe=("import onnxruntime as o, onnx; from onnx import helper as h, TensorProto as T;"
+           "g=h.make_graph([h.make_node('Relu',['x'],['y'])],'g',"
+           "[h.make_tensor_value_info('x',T.FLOAT,[1,2])],[h.make_tensor_value_info('y',T.FLOAT,[1,2])]);"
+           "m=h.make_model(g,opset_imports=[h.make_opsetid('',13)]); m.ir_version=9;"
+           "onnx.save_model(m,'/tmp/_eo_gpuprobe.onnx');"
+           "s=o.InferenceSession('/tmp/_eo_gpuprobe.onnx',providers=['CUDAExecutionProvider']);"
+           "assert 'CUDAExecutionProvider' in s.get_providers()")
+    try:
+        _GPU_USABLE=subprocess.run([sys.executable,"-c",probe],capture_output=True,timeout=60).returncode==0
+    except Exception:
+        _GPU_USABLE=False
+    return _GPU_USABLE
+
 def _pick_providers():
-    """Benchmark on the best available provider so the number reflects the real target.
-    On a Jetson/GPU box this is CUDA/TensorRT; a CPU-only number does NOT predict GPU/Jetson."""
+    """Benchmark on the best USABLE provider so the number reflects the real target.
+    On a Jetson/GPU box this is CUDA/TensorRT; a CPU-only number does NOT predict GPU/Jetson.
+    GPU is used only when a child-process probe confirms it works (avoids a dead-GPU segfault)."""
     import onnxruntime as ort
-    avail=ort.get_available_providers()
-    for p in ("TensorrtExecutionProvider","CUDAExecutionProvider"):
-        if p in avail: return [p,"CPUExecutionProvider"], p
+    if _gpu_usable():
+        avail=ort.get_available_providers()
+        for p in ("TensorrtExecutionProvider","CUDAExecutionProvider"):
+            if p in avail: return [p,"CPUExecutionProvider"], p
     return ["CPUExecutionProvider"], "CPUExecutionProvider"
 
 def _is_classifier_output(a):
