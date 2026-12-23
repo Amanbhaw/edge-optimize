@@ -10,7 +10,7 @@ import os, time, json, numpy as np, onnx
 from onnx import numpy_helper
 from collections import Counter
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 def _human(n):
     for u in ["","K","M","B"]:
@@ -296,6 +296,48 @@ def export_pt(src, imgsz=640, opset=13):
     print(f"[.pt] exported -> {p}")
     return p
 
+def load_any(src, input_shape=None, dst=None, imgsz=640, opset=13):
+    """Convert ANY supported model format to ONNX so it can go through optimize().
+    .onnx -> passthrough; YOLO .pt/.pth -> ultralytics; generic torch nn.Module .pt -> torch.onnx
+    (needs input_shape); TensorFlow SavedModel dir / .h5 / .keras / .tflite -> tf2onnx.
+    ONNX is the portable layer that then runs on CPU/ARM/Jetson/Windows. Returns the .onnx path.
+    Not magic: a weights-only state_dict .pt (no architecture) and a frozen .pb (no node names)
+    cannot be auto-converted -- those need you to export the .onnx yourself first."""
+    low=str(src).lower()
+    if low.endswith(".onnx"): return src
+    if low.endswith((".pt",".pth")):
+        try:
+            return export_pt(src, imgsz=imgsz, opset=opset)      # YOLO/ultralytics
+        except SystemExit:
+            import torch
+            obj=torch.load(src, map_location="cpu", weights_only=False)
+            if not hasattr(obj,"forward"):
+                raise SystemExit("[.pt] weights-only state_dict (no architecture): load it into your model "
+                                 "class and torch.onnx.export it yourself, then pass the .onnx.")
+            if input_shape is None:
+                raise SystemExit("[.pt] generic PyTorch model needs input_shape=(1,C,H,W); pass --shape.")
+            obj.eval(); dst=dst or os.path.splitext(src)[0]+".onnx"
+            torch.onnx.export(obj, torch.randn(*input_shape), dst, opset_version=opset,
+                              input_names=["input"], output_names=["output"])
+            print(f"[.pt] generic torch -> {dst}"); return dst
+    # TensorFlow family
+    if os.path.isdir(src) or low.endswith((".h5",".keras",".tflite",".pb")):
+        import tf2onnx
+        base=src.rstrip("/") if os.path.isdir(src) else os.path.splitext(src)[0]
+        dst=dst or base+".onnx"
+        if low.endswith((".h5",".keras")):
+            import tensorflow as tf
+            model=tf.keras.models.load_model(src)
+            tf2onnx.convert.from_keras(model, opset=opset, output_path=dst)
+            print(f"[tf] keras -> {dst}"); return dst
+        import subprocess, sys
+        if os.path.isdir(src):   cmd=[sys.executable,"-m","tf2onnx.convert","--saved-model",src,"--output",dst,"--opset",str(opset)]
+        elif low.endswith(".tflite"): cmd=[sys.executable,"-m","tf2onnx.convert","--tflite",src,"--output",dst,"--opset",str(opset)]
+        else: raise SystemExit("[.pb] a frozen graph needs --inputs/--outputs node names; convert to ONNX with "
+                               "tf2onnx yourself (or use a SavedModel dir), then pass the .onnx.")
+        subprocess.run(cmd, check=True); print(f"[tf] -> {dst}"); return dst
+    raise SystemExit(f"[load] unsupported format: {src} (use .onnx, YOLO .pt, SavedModel, .h5/.keras, .tflite)")
+
 def optimize(src, input_shape=None, calib=None, mode="int8", report=True, gate=0.90,
              exclude_head=True, head_hops=6, calib_method="percentile", tensorrt=False):
     """One command: audit -> optimize -> measured benchmark -> accuracy GATE -> saved report.
@@ -303,9 +345,9 @@ def optimize(src, input_shape=None, calib=None, mode="int8", report=True, gate=0
     head_hops: how many layers before the output to keep in full precision (YOLO DFL needs ~6).
     calib_method: 'percentile' (clips outliers), 'entropy', or 'minmax'.
     A YOLOv8/9/11 .pt is auto-exported to ONNX first."""
-    if not os.path.isfile(src):
-        print(f"[error] model file not found: {src}"); return None
-    if str(src).lower().endswith(".pt"): src=export_pt(src)
+    if not (os.path.isfile(src) or os.path.isdir(src)):
+        print(f"[error] model not found: {src}"); return None
+    if not str(src).lower().endswith(".onnx"): src=load_any(src, input_shape=input_shape)
     try:
         a=audit(src)
     except Exception as e:
@@ -403,8 +445,8 @@ def _cli(argv=None):
     p.add_argument("--tensorrt", action="store_true", help="emit a TensorRT-buildable INT8 QDQ (symmetric INT8 acts + bias FP32); needed for Jetson/Orin trtexec")
     p.add_argument("--no-report", action="store_true")
     a=p.parse_args(argv)
-    if not os.path.isfile(a.model):
-        p.error(f"model file not found: {a.model}")            # clean message + exit 2, no traceback
+    if not (os.path.isfile(a.model) or os.path.isdir(a.model)):
+        p.error(f"model not found: {a.model}")                 # clean message + exit 2, no traceback
     shape=tuple(int(x) for x in a.shape.split(",")) if a.shape else None
     calib=[np.load(f) for f in sorted(glob.glob(os.path.join(a.calib,"*.npy")))] if a.calib else None
     if a.calib and not calib: print(f"[warn] no .npy files in {a.calib}; using random calib (smoke-test)")
