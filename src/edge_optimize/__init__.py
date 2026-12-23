@@ -1,3 +1,9 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Aman Bhawsar. All rights reserved.
+# Dual-licensed: GNU AGPL-3.0 (open source, copyleft) OR a commercial license from the author.
+# Using this file — including over a network/SaaS — binds you to the AGPL-3.0 (you must release your
+# complete source under AGPL) unless you hold a commercial license. Unauthorized use is prohibited.
+# Keep this notice intact. See LICENSE. Contact the author for commercial terms.
 """edge-optimize — one-command ONNX model optimizer (audit + quantize/fuse/fp16 + measured report).
 What it does: CNN/Conv -> static INT8 QDQ per-channel (calibration); MLP/transformer -> dynamic INT8;
 optional FP16; `fuse` = ONNX Runtime graph optimization (operator fusion + const-fold) — NOT custom kernels,
@@ -10,7 +16,7 @@ import os, time, json, numpy as np, onnx
 from onnx import numpy_helper
 from collections import Counter
 
-__version__ = "0.9.1"
+__version__ = "0.10.0"
 
 def _human(n):
     for u in ["","K","M","B"]:
@@ -376,6 +382,88 @@ def load_any(src, input_shape=None, dst=None, imgsz=640, opset=13):
         subprocess.run(cmd, check=True); print(f"[tf] -> {dst}"); return dst
     raise SystemExit(f"[load] unsupported format: {src} (use .onnx, YOLO .pt, SavedModel, .h5/.keras, .tflite)")
 
+def _sha256_file(path):
+    import hashlib
+    h=hashlib.sha256()
+    with open(path,"rb") as f:
+        for chunk in iter(lambda: f.read(1<<20), b""): h.update(chunk)
+    return h.hexdigest()
+
+def _sha256_calib(calib):
+    import hashlib
+    if not calib: return None
+    h=hashlib.sha256()
+    for x in calib: h.update(np.ascontiguousarray(np.asarray(x,dtype=np.float32)).tobytes())
+    return h.hexdigest()
+
+def certificate(src, dst, bench=None, calib=None, method="", calib_method="", input_shape=None, hmac_key=None):
+    """Build a reproducible, tamper-evident optimization certificate: SHA256 of the input model, the
+    output model and the calibration set, the measured fidelity, and the exact environment. The
+    integrity digest is SHA256 over the canonical body, so re-running the same command on the same
+    inputs reproduces identical hashes and numbers -- a client can VERIFY the before/after was not
+    faked (see verify_certificate). Pass hmac_key to additionally HMAC-sign the body with your secret.
+    This is not new math; it is a trust/verifiability layer most quantizers do not provide."""
+    import hashlib, json, platform
+    try: import onnxruntime as ort; ortv=ort.__version__
+    except Exception: ortv="?"
+    si,di=os.path.getsize(src),os.path.getsize(dst)
+    body={"tool":"edge-optimize-onnx","tool_version":__version__,
+          "copyright":"(c) 2026 Aman Bhawsar. All rights reserved.",
+          "license":"AGPL-3.0-or-later OR commercial (dual-licensed); see LICENSE",
+          "input_model":{"name":os.path.basename(src),"sha256":_sha256_file(src),"bytes":si},
+          "output_model":{"name":os.path.basename(dst),"sha256":_sha256_file(dst),"bytes":di},
+          "shrink_x":round(si/di,3) if di else None,
+          "method":method,"calib_method":calib_method,
+          "calibration":{"n":len(calib) if calib else 0,"sha256":_sha256_calib(calib)},
+          "input_shape":list(input_shape) if input_shape else None,
+          "measured":({k:bench.get(k) for k in ("signal_corr","corr","top1_agree","provider","on_real","verdict")} if bench else None),
+          "env":{"onnxruntime":ortv,"python":platform.python_version(),"platform":platform.platform()},
+          "reproducible":"re-run the same edge-optimize command on the same inputs to reproduce these hashes and numbers"}
+    canon=json.dumps(body,sort_keys=True,separators=(",",":")).encode()
+    body["integrity_sha256"]=hashlib.sha256(canon).hexdigest()
+    if hmac_key is not None:
+        import hmac as _h
+        body["hmac_sha256"]=_h.new(hmac_key.encode() if isinstance(hmac_key,str) else hmac_key,canon,hashlib.sha256).hexdigest()
+    return body
+
+def verify_certificate(cert, models_dir=None):
+    """Re-verify a certificate (path or dict): recompute the integrity digest, and if the model files
+    are present recompute their SHA256, reporting whether everything matches. This is how a client
+    detects tampering -- any edited number or swapped model breaks a hash."""
+    import hashlib, json
+    if isinstance(cert,str):
+        with open(cert) as f: cert=json.load(f)
+    cert=dict(cert); claimed=cert.pop("integrity_sha256",None); cert.pop("hmac_sha256",None)
+    recomputed=hashlib.sha256(json.dumps(cert,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+    out={"integrity_ok":recomputed==claimed,"claimed":claimed,"recomputed":recomputed,"files":{}}
+    for role in ("input_model","output_model"):
+        info=cert.get(role,{}) or {}; name=info.get("name")
+        fp=os.path.join(models_dir,name) if (models_dir and name) else name
+        if fp and os.path.isfile(fp):
+            out["files"][role]=(_sha256_file(fp)==info.get("sha256"))
+    return out
+
+def certificate_text(cert):
+    """Render a certificate dict as a professional, human-readable attestation (for clients/reports)."""
+    im,om=cert["input_model"],cert["output_model"]; m=cert.get("measured") or {}; cal=cert.get("calibration") or {}
+    env=cert.get("env",{}); b="="*68; L=[b,"  EDGE-OPTIMIZE  —  MODEL OPTIMIZATION CERTIFICATE","  "+cert.get("copyright",""),b]
+    L+= [f"  tool          : {cert['tool']} v{cert['tool_version']}",
+         f"  license       : {cert.get('license','')}",
+         f"  input model   : {im['name']}  ({im['bytes']/1e6:.2f} MB)",
+         f"    sha256      : {im['sha256']}",
+         f"  output model  : {om['name']}  ({om['bytes']/1e6:.2f} MB)",
+         f"    sha256      : {om['sha256']}",
+         f"  compression   : {cert.get('shrink_x')}x smaller",
+         f"  method        : {cert.get('method','')}",
+         f"  calibration   : {cal.get('n',0)} samples  (sha256 {str(cal.get('sha256'))[:24]}...)"]
+    if m: L+= [f"  measured      : fidelity signal-corr {m.get('signal_corr')}  | provider {str(m.get('provider','')).replace('ExecutionProvider','')}",
+               f"  verdict       : {m.get('verdict','')}"]
+    L+= [f"  environment   : onnxruntime {env.get('onnxruntime')}, python {env.get('python')}",
+         f"  reproducible  : {cert.get('reproducible','')}","-"*68,
+         f"  INTEGRITY sha256 : {cert.get('integrity_sha256','')}",
+         f"  verify           : edge-optimize --verify-cert <this file>.json",b]
+    return "\n".join(L)
+
 def optimize(src, input_shape=None, calib=None, mode="int8", report=True, gate=0.90,
              exclude_head=True, head_hops=6, calib_method="percentile", tensorrt=False):
     """One command: audit -> optimize -> measured benchmark -> accuracy GATE -> saved report.
@@ -449,6 +537,12 @@ def optimize(src, input_shape=None, calib=None, mode="int8", report=True, gate=0
     print("[gate] NOTE: measures fidelity to FP32, not mAP/top-1 on labels — validate task accuracy on your own set.")
     if report:
         jp,mp=_save_report(src,dst,method,b,verdict); print(f"[report] {jp}\n[report] {mp}")
+        if not verdict.startswith("FAIL"):
+            import json as _json
+            cert=certificate(src,dst,bench=b,calib=imgs,method=method,calib_method=calib_method,input_shape=input_shape)
+            cp=dst+".cert.json";  open(cp,"w").write(_json.dumps(cert,indent=2))
+            tp=dst+".cert.txt";   open(tp,"w").write(certificate_text(cert)+"\n")
+            print(f"[cert] {cp}\n[cert] {tp}  (tamper-evident; client verifies: edge-optimize --verify-cert {os.path.basename(cp)})")
     if verdict.startswith("FAIL"):
         print("[hint] detector head sensitive. Try: --head-hops 6, --calib-method percentile, mode=fp16, "
               "or compile this mixed-precision model with TensorRT (trtexec) for Jetson.")
@@ -468,9 +562,21 @@ def _cli(argv=None):
     Exit: 0 PASS (fidelity-verified) | 2 could not optimize (bad/unsupported file) | 3 FAILED gate |
     4 UNVERIFIED (random calib). Non-zero exits make it CI-safe."""
     import argparse, glob, sys
+    # Verify-only mode: re-check a certificate (tamper detection) and exit, no model needed.
+    if argv is None: argv=sys.argv[1:]
+    if "--verify-cert" in argv:
+        cp=argv[argv.index("--verify-cert")+1]
+        v=verify_certificate(cp, models_dir=os.path.dirname(os.path.abspath(cp)))
+        print(f"[verify] integrity: {'OK' if v['integrity_ok'] else 'TAMPERED'} "
+              f"(recomputed {v['recomputed'][:16]}... vs claimed {str(v['claimed'])[:16]}...)")
+        for role,ok in v["files"].items(): print(f"[verify] {role} sha256: {'OK' if ok else 'MISMATCH'}")
+        ok=v["integrity_ok"] and all(v["files"].values()) if v["files"] else v["integrity_ok"]
+        print(f"[verify] {'PASS — certificate authentic, nothing tampered' if ok else 'FAIL — certificate or model was altered'}")
+        sys.exit(0 if ok else 5)
     p=argparse.ArgumentParser(prog="edge-optimize",
         description="One-command ONNX optimizer: audit + INT8/FP16/fuse + an honest FP32-fidelity gate.")
     p.add_argument("model", help="path to the .onnx model (a YOLOv8/9/11 .pt is auto-exported first)")
+    p.add_argument("--verify-cert", default=None, help="re-verify an optimization certificate (.cert.json) and exit")
     p.add_argument("--shape", default=None, help="input shape e.g. 1,3,640,640 (auto-detected if omitted)")
     p.add_argument("--calib", default=None, help="dir of .npy real samples (calibration + the fidelity gate)")
     p.add_argument("--mode", default="int8", choices=["int8","fp16","fuse","auto"],

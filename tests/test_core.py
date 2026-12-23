@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 Aman Bhawsar. All rights reserved. Dual-licensed: AGPL-3.0 OR commercial. See LICENSE.
 """Lightweight tests for edge-optimize: build tiny ONNX models in-process (no external files)."""
 import os, numpy as np, onnx
 from onnx import helper, TensorProto

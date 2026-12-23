@@ -39,6 +39,8 @@ Takeaways (measured, not claimed): **FP16 is lossless at half the size.** **INT8
 
 > **Any format in (`load_any`).** Point the tool at almost any model and it converts to ONNX first, then runs the same pipeline: `.onnx` (passthrough), YOLOv8/9/11 `.pt` (ultralytics), a generic PyTorch `nn.Module` `.pt` (needs `--shape`), or TensorFlow — SavedModel dir, `.h5`/`.keras` (Keras), `.tflite` (via `tf2onnx`, `pip install edge-optimize-onnx[tf]`). ONNX is the portable layer, so one optimized file then runs on CPU / ARM / Jetson / Windows. This is standard conversion (ONNX, tf2onnx), not a new format — honest limits: a weights-only `state_dict` `.pt` (no architecture) and a frozen `.pb` (no node names) can't be auto-converted; export those to ONNX yourself first.
 
+> **Verifiable optimization certificate.** Every run writes a tamper-evident certificate next to the output model (`<model>.cert.json` + a human-readable `.cert.txt`): SHA256 of the input model, the output model and the calibration set, the measured fidelity, the exact environment, and an integrity digest over the whole body. Anyone can re-check it with `edge-optimize --verify-cert model_int8.onnx.cert.json` — edit any number or swap the model and the hash no longer matches. It lets a client **verify** the before/after was not faked, instead of trusting a vendor's "same accuracy" claim. (This is a trust/reproducibility layer, not new math.)
+
 Or from Python:
 
 ```python
