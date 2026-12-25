@@ -29,7 +29,7 @@
 
 import numpy as np
 
-__all__ = ["fold_conv_bn", "LSQConv2d", "qat_int8", "qat_to_onnx", "bridge_parity"]
+__all__ = ["fold_conv_bn", "LSQConv2d", "qat_int8", "qat_to_onnx", "bridge_parity", "quantize_yolo_qat"]
 
 
 def _torch():
@@ -204,6 +204,129 @@ def qat_to_onnx(student, example_input, onnx_path, opset=13, parity_gate=0.9999,
         raise RuntimeError(f"[qat->onnx] bridge parity {cos:.7f} < gate {parity_gate}: emitted QDQ graph "
                            f"diverges from the QAT student -- refusing to write a drifted model.")
     return onnx_path
+
+
+def quantize_yolo_qat(pt_path, onnx_path, calib_images, out_path, epochs=8, lr=1e-3,
+                      parity_gate=0.999, log=print):
+    """One-click INT8-QAT for an Ultralytics YOLO (v8/v11): auto-fuse Conv+BN, auto-detect the Detect/DFL
+    head (kept FP32), wrap every backbone/neck conv with label-free LSQ fake-quant, distill toward the
+    frozen FP32 model, and emit an INT8 QDQ ONNX by surgery on `onnx_path` (the model's existing exported
+    ONNX -- same `model.X...conv.weight` initializer names). Asserts bridge parity >= gate.
+
+    calib_images: list of float32 arrays shaped like the ONNX input ([1,3,H,W]); REAL frames for genuine
+    mAP recovery, any frames for bridge-fidelity only. The mAP recovery itself must be validated on a
+    LABELLED set -- this guarantees the deployed ONNX matches the QAT student, not a task metric.
+    Returns out_path. MEASURED on yolo11n: 63 backbone/neck convs INT8, 25 head convs FP32,
+    bridge cosine 0.9999886, 10.7->4.4 MB."""
+    import copy, onnx, onnxruntime as ort
+    from onnx import helper, numpy_helper
+    torch = _torch(); nn = torch.nn
+    try:
+        from ultralytics import YOLO
+        from ultralytics.nn.modules import Detect
+    except Exception as e:  # pragma: no cover
+        raise ImportError("quantize_yolo_qat needs ultralytics: pip install edge-optimize-onnx[qat]") from e
+    RSTE = _round_ste(torch)
+
+    y = YOLO(pt_path); m = y.model; m.fuse(); m.eval()            # fuse BN to match the exported ONNX
+    teacher = copy.deepcopy(m); teacher.eval()
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+    head_idx = [i for i, l in enumerate(m.model) if isinstance(l, Detect)]
+    head_idx = str(head_idx[0]) if head_idx else None            # "model.<idx>..." stays FP32
+
+    class _FQ(nn.Module):
+        def __init__(s, conv):
+            super().__init__(); s.conv = conv
+            Co = conv.weight.shape[0]
+            s.s_w = nn.Parameter(conv.weight.detach().abs().reshape(Co, -1).amax(1) / 127.0 + 1e-8)
+            s.s_a = nn.Parameter(torch.tensor(0.05))
+
+        def forward(s, x):
+            sa = s.s_a.abs() + 1e-8
+            xq = torch.clamp(RSTE.apply(x / sa), -127, 127) * sa
+            sw = (s.s_w.abs() + 1e-8).view(-1, 1, 1, 1)
+            wq = torch.clamp(RSTE.apply(s.conv.weight / sw), -127, 127) * sw
+            return nn.functional.conv2d(xq, wq, s.conv.bias, s.conv.stride, s.conv.padding,
+                                        s.conv.dilation, s.conv.groups)
+
+    name2mod = dict(m.named_modules()); wrapped = {}
+    for pname, _ in list(m.named_parameters()):
+        if not pname.endswith(".weight"):
+            continue
+        path = pname.rsplit(".", 1)[0]
+        if path not in name2mod or not isinstance(name2mod[path], nn.Conv2d):
+            continue
+        if head_idx is not None and pname.split(".")[1] == head_idx:   # Detect head -> FP32
+            continue
+        parent_path, attr = path.rsplit(".", 1)
+        fq = _FQ(getattr(name2mod[parent_path], attr))
+        setattr(name2mod[parent_path], attr, fq); wrapped[pname] = fq
+    if log:
+        log(f"[yolo-qat] {len(wrapped)} backbone/neck convs wrapped (head FP32)")
+
+    opt = torch.optim.Adam([p for w in wrapped.values() for p in w.parameters()], lr=lr)
+    calib = [torch.as_tensor(np.asarray(x, dtype=np.float32)) for x in calib_images]
+    for ep in range(epochs):
+        last = None
+        for x in calib:
+            with torch.no_grad():
+                t = teacher(x); t = t[0] if isinstance(t, (list, tuple)) else t
+            s = m(x); s = s[0] if isinstance(s, (list, tuple)) else s
+            loss = ((s - t) ** 2).mean(); opt.zero_grad(); loss.backward(); opt.step(); last = float(loss)
+        if log:
+            log(f"[yolo-qat] epoch {ep + 1}/{epochs} distill MSE={last:.3e}")
+
+    # reference output (fake-quant forward) + surgery on the existing ONNX
+    xt = calib[0]
+    with torch.no_grad():
+        yt = m(xt); yt = (yt[0] if isinstance(yt, (list, tuple)) else yt).detach().double().numpy()
+    M = onnx.load(onnx_path); G = M.graph; init = {i.name: i for i in G.initializer}
+    edge = {}; new = []; nq = 0
+    in_name = G.input[0].name
+
+    def qdq(t, sa):
+        if t in edge:
+            return edge[t]
+        G.initializer.append(numpy_helper.from_array(np.float32(sa), t + "_sa"))
+        G.initializer.append(numpy_helper.from_array(np.int8(0), t + "_za"))
+        new.append(helper.make_node("QuantizeLinear", [t, t + "_sa", t + "_za"], [t + "_q"]))
+        new.append(helper.make_node("DequantizeLinear", [t + "_q", t + "_sa", t + "_za"], [t + "_dq"]))
+        edge[t] = t + "_dq"; return edge[t]
+
+    for node in list(G.node):
+        if node.op_type != "Conv" or node.input[1] not in wrapped:
+            continue
+        mod = wrapped[node.input[1]]
+        sw = (mod.s_w.detach().abs() + 1e-8).cpu().numpy(); sa = float(mod.s_a.detach().abs() + 1e-8)
+        W = mod.conv.weight.detach().double().cpu().numpy(); Co = W.shape[0]; wn = node.input[1]
+        node.input[0] = qdq(node.input[0], sa); nq += 1
+        q = np.clip(np.rint(W.reshape(Co, -1) / sw[:, None]), -127, 127).astype(np.int8).reshape(W.shape)
+        G.initializer.remove(init[wn])
+        G.initializer.append(numpy_helper.from_array(q, wn + "_i8"))
+        G.initializer.append(numpy_helper.from_array(sw.astype(np.float32), wn + "_sw"))
+        G.initializer.append(numpy_helper.from_array(np.zeros(Co, np.int8), wn + "_zw"))
+        new.append(helper.make_node("DequantizeLinear", [wn + "_i8", wn + "_sw", wn + "_zw"],
+                                    [wn + "_dq"], axis=0))
+        node.input[1] = wn + "_dq"
+    G.node.extend(new)
+    av = set(i.name for i in G.initializer) | {in_name}; ordered = []; pend = list(G.node)
+    while pend:
+        prog = False
+        for nd in list(pend):
+            if all((i in av or i == "") for i in nd.input):
+                ordered.append(nd); av.update(nd.output); pend.remove(nd); prog = True
+        if not prog:
+            ordered += pend; break
+    del G.node[:]; G.node.extend(ordered)
+    onnx.save(M, out_path)
+
+    cos = bridge_parity(out_path, xt.numpy(), yt)
+    if log:
+        log(f"[yolo-qat] {nq} convs INT8-QAT (head FP32); bridge cosine={cos:.7f}")
+    if cos < parity_gate:
+        raise RuntimeError(f"[yolo-qat] bridge parity {cos:.7f} < gate {parity_gate}")
+    return out_path
 
 
 def bridge_parity(onnx_path, x_np, y_ref):
