@@ -267,6 +267,10 @@ def quantize_yolo_qat(pt_path, onnx_path, calib_images, out_path, epochs=8, lr=1
 
     opt = torch.optim.Adam([p for w in wrapped.values() for p in w.parameters()], lr=lr)
     calib = [torch.as_tensor(np.asarray(x, dtype=np.float32)) for x in calib_images]
+    if not calib:
+        raise ValueError("quantize_yolo_qat: calib_images is empty. Pass a non-empty list of preprocessed "
+                         "frames, each shaped (1,3,H,W) float32 in [0,1] (e.g. real images resized to the "
+                         "model's imgsz). QAT distills on these samples, so it cannot run with none.")
     for ep in range(epochs):
         last = None
         for x in calib:

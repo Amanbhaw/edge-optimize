@@ -16,7 +16,7 @@ import os, time, json, numpy as np, onnx
 from onnx import numpy_helper
 from collections import Counter
 
-__version__ = "0.16.1"
+__version__ = "0.16.2"
 from .qat_bridge import fold_conv_bn, LSQConv2d, qat_int8, qat_to_onnx, bridge_parity, quantize_yolo_qat  # label-free QAT + exact QAT->ONNX bridge + one-click YOLO ([qat] extra)
 
 def _human(n):
