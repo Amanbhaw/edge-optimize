@@ -16,7 +16,8 @@ import os, time, json, numpy as np, onnx
 from onnx import numpy_helper
 from collections import Counter
 
-__version__ = "0.12.1"
+__version__ = "0.14.0"
+from .qat_bridge import fold_conv_bn, LSQConv2d, qat_int8, qat_to_onnx, bridge_parity  # label-free QAT + exact QAT->ONNX bridge ([qat] extra)
 
 def _human(n):
     for u in ["","K","M","B"]:
