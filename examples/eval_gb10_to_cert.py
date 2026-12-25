@@ -20,6 +20,19 @@
 import argparse, json, os, sys, time
 
 
+def _model_imgsz(onnx_path):
+    """read a static ONNX input's H/W so eval imgsz matches the export (mismatch = cryptic ORT error)."""
+    import onnx
+    try:
+        d = onnx.load(onnx_path).graph.input[0].type.tensor_type.shape.dim
+        h, w = d[2], d[3]
+        if h.HasField("dim_value") and w.HasField("dim_value") and h.dim_value > 0:
+            return int(h.dim_value), int(w.dim_value)
+    except Exception:
+        pass
+    return None  # dynamic axes: caller's imgsz is fine
+
+
 def _val_map(onnx_path, data_yaml, imgsz):
     """ground-truth mAP@50:95 and mAP@50 via Ultralytics .val() (loads ONNX directly)."""
     from ultralytics import YOLO
@@ -57,6 +70,12 @@ def main():
 
     import edge_optimize as eo
     bench = {"on_real": True, "target": __import__("platform").platform()}
+
+    ms = _model_imgsz(a.quant)
+    if ms and tuple(ms) != (a.imgsz, a.imgsz):
+        print(f"[eval] NOTE: {os.path.basename(a.quant)} has a static input {ms[0]}x{ms[1]}; "
+              f"overriding --imgsz {a.imgsz} -> {ms[0]} to match the export (else ORT rejects the shape)")
+        a.imgsz = ms[0]
 
     if a.data:
         print(f"[eval] FP32 mAP on {a.data} ...")
