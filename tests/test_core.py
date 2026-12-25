@@ -62,3 +62,41 @@ def test_optimize_random_calib_is_unverified(tmp_path):
 def test_head_nodes_default_six(tmp_path):
     p = str(tmp_path / "m.onnx"); _tiny_mlp(p)
     assert isinstance(eo.head_nodes(p, 6), list)
+
+
+def test_load_any_state_dict_clean_refuse(tmp_path):
+    # regression: a weights-only state_dict .pt must give a clean 'state_dict' SystemExit,
+    # not a cryptic KeyError 'model' leaking from the ultralytics export path.
+    import pytest
+    torch = pytest.importorskip("torch")
+    from collections import OrderedDict
+    p = str(tmp_path / "sd.pt")
+    torch.save(OrderedDict([("layer.weight", torch.randn(4, 4))]), p)
+    with pytest.raises(SystemExit) as ei:
+        eo.load_any(p)
+    assert "state_dict" in str(ei.value)
+
+
+def test_cli_unsupported_format_exits_2(tmp_path):
+    # regression: an unsupported input must exit 2 (not 1 from a leaked SystemExit string).
+    import subprocess, sys
+    bad = tmp_path / "x.txt"; bad.write_text("not a model")
+    r = subprocess.run([sys.executable, "-m", "edge_optimize", str(bad), "--mode", "int8"],
+                       capture_output=True, text=True)
+    assert r.returncode == 2, f"expected exit 2, got {r.returncode}"
+
+
+def test_cli_gate_fail_exits_3(tmp_path):
+    # the full exit-code contract: real calib provided (on_real) + an impossible gate -> FAIL -> exit 3
+    # (distinct from exit 4 UNVERIFIED, which is when no calib is given).
+    import subprocess, sys
+    p = str(tmp_path / "m.onnx"); _tiny_mlp(p)
+    cdir = tmp_path / "calib"; cdir.mkdir()
+    for i in range(3):
+        np.save(str(cdir / f"c{i}.npy"), np.random.randn(1, 8).astype(np.float32))
+    # gate 1.1 is physically unreachable (signal-corr <= 1.0), so the FAIL->exit-3 path fires
+    # deterministically regardless of how clean int8 happens to be on this tiny model.
+    r = subprocess.run([sys.executable, "-m", "edge_optimize", p, "--mode", "int8",
+                        "--calib", str(cdir), "--gate", "1.1", "--no-report"],
+                       capture_output=True, text=True)
+    assert r.returncode == 3, f"expected exit 3 (gate FAIL), got {r.returncode}"

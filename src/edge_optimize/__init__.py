@@ -16,7 +16,7 @@ import os, time, json, numpy as np, onnx
 from onnx import numpy_helper
 from collections import Counter
 
-__version__ = "0.16.0"
+__version__ = "0.16.1"
 from .qat_bridge import fold_conv_bn, LSQConv2d, qat_int8, qat_to_onnx, bridge_parity, quantize_yolo_qat  # label-free QAT + exact QAT->ONNX bridge + one-click YOLO ([qat] extra)
 
 def _human(n):
@@ -841,10 +841,14 @@ def load_any(src, input_shape=None, dst=None, imgsz=640, opset=13):
     if low.endswith((".pt",".pth")):
         try:
             return export_pt(src, imgsz=imgsz, opset=opset)      # YOLO/ultralytics
-        except SystemExit:
-            import torch
-            obj=torch.load(src, map_location="cpu", weights_only=False)
-            if not hasattr(obj,"forward"):
+        except Exception as pt_err:                              # KeyError 'model' etc. for non-YOLO .pt
+            try:
+                import torch
+                obj=torch.load(src, map_location="cpu", weights_only=False)
+            except Exception:
+                raise SystemExit(f"[.pt] could not load {os.path.basename(src)} as a YOLO model or a torch "
+                                 f"checkpoint ({type(pt_err).__name__}): export it to ONNX yourself and pass the .onnx.")
+            if not hasattr(obj,"forward"):                       # dict / OrderedDict / state_dict / YOLO ckpt dict
                 raise SystemExit("[.pt] weights-only state_dict (no architecture): load it into your model "
                                  "class and torch.onnx.export it yourself, then pass the .onnx.")
             if input_shape is None:
@@ -1257,10 +1261,15 @@ def _cli(argv=None):
     shape=tuple(int(x) for x in a.shape.split(",")) if a.shape else None
     calib=[np.load(f) for f in sorted(glob.glob(os.path.join(a.calib,"*.npy")))] if a.calib else None
     if a.calib and not calib: print(f"[warn] no .npy files in {a.calib}; using random calib (smoke-test)")
-    res=optimize(a.model, input_shape=shape, calib=calib or None, mode=a.mode, report=not a.no_report,
-                 gate=a.gate, exclude_head=not a.quant_head, head_hops=a.head_hops, calib_method=a.calib_method,
-                 tensorrt=a.tensorrt, bias_correct=a.bias_correct, low_memory=a.low_memory,
-                 obc_compensate=a.obc_compensate)
+    try:
+        res=optimize(a.model, input_shape=shape, calib=calib or None, mode=a.mode, report=not a.no_report,
+                     gate=a.gate, exclude_head=not a.quant_head, head_hops=a.head_hops, calib_method=a.calib_method,
+                     tensorrt=a.tensorrt, bias_correct=a.bias_correct, low_memory=a.low_memory,
+                     obc_compensate=a.obc_compensate)
+    except SystemExit as se:                                    # load_any/unsupported raise a message, not a code
+        if isinstance(se.code, int): raise                      # an explicit numeric exit is kept as-is
+        print(se.code)                                          # clean message, no traceback
+        sys.exit(2)                                             # 2 = could not load/optimize (unsupported format)
     if res is None: sys.exit(2)                                 # could not optimize (unsupported/skip/read error)
     dst,b=res
     if dst is not None: sys.exit(0)                             # PASS, fidelity-verified, file written
