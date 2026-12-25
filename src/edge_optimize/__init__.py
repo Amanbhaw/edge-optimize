@@ -16,7 +16,7 @@ import os, time, json, numpy as np, onnx
 from onnx import numpy_helper
 from collections import Counter
 
-__version__ = "0.15.0"
+__version__ = "0.16.0"
 from .qat_bridge import fold_conv_bn, LSQConv2d, qat_int8, qat_to_onnx, bridge_parity, quantize_yolo_qat  # label-free QAT + exact QAT->ONNX bridge + one-click YOLO ([qat] extra)
 
 def _human(n):
@@ -985,7 +985,7 @@ def _sha256_calib(calib):
     for x in calib: h.update(np.ascontiguousarray(np.asarray(x,dtype=np.float32)).tobytes())
     return h.hexdigest()
 
-def certificate(src, dst, bench=None, calib=None, method="", calib_method="", input_shape=None, hmac_key=None):
+def certificate(src, dst, bench=None, calib=None, method="", calib_method="", input_shape=None, hmac_key=None, dataset=None):
     """Build a reproducible, tamper-evident optimization certificate: SHA256 of the input model, the
     output model and the calibration set, the measured fidelity, and the exact environment. The
     integrity digest is SHA256 over the canonical body, so re-running the same command on the same
@@ -1005,7 +1005,10 @@ def certificate(src, dst, bench=None, calib=None, method="", calib_method="", in
           "method":method,"calib_method":calib_method,
           "calibration":{"n":len(calib) if calib else 0,"sha256":_sha256_calib(calib)},
           "input_shape":list(input_shape) if input_shape else None,
-          "measured":({k:bench.get(k) for k in ("signal_corr","corr","top1_agree","provider","on_real","verdict")} if bench else None),
+          # fidelity (proxy) + optional on-target GROUND-TRUTH task metrics (mAP/latency/Rank-1) when supplied
+          "measured":({k:bench.get(k) for k in ("signal_corr","corr","top1_agree","provider","on_real","verdict",
+                       "map50_95","map50","fp32_map50_95","p50_ms","p99_ms","rank1","peak_rss_mb","target") if k in bench} if bench else None),
+          "dataset":({"name":os.path.basename(dataset),"sha256":_sha256_file(dataset)} if dataset and os.path.isfile(dataset) else ({"name":str(dataset)} if dataset else None)),
           "env":{"onnxruntime":ortv,"python":platform.python_version(),"platform":platform.platform()},
           "reproducible":"re-run the same edge-optimize command on the same inputs to reproduce these hashes and numbers"}
     canon=json.dumps(body,sort_keys=True,separators=(",",":")).encode()
