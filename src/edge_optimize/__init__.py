@@ -16,7 +16,7 @@ import os, time, json, numpy as np, onnx
 from onnx import numpy_helper
 from collections import Counter
 
-__version__ = "0.16.2"
+__version__ = "0.17.0"
 from .qat_bridge import fold_conv_bn, LSQConv2d, qat_int8, qat_to_onnx, bridge_parity, quantize_yolo_qat  # label-free QAT + exact QAT->ONNX bridge + one-click YOLO ([qat] extra)
 
 def _human(n):
@@ -129,6 +129,36 @@ def _calib_reader(input_name, samples, dtype=np.float32):
             x=next(s.it,None)
             return None if x is None else {input_name:np.asarray(x,dtype=dtype)}
     return _R()
+
+def _calib_entropy_bits(samples, bins=2048):
+    """Mean Shannon entropy (bits) of |pixel| over the calibration frames. Natural images have spatial
+    structure -> a peaked, heavy-tailed histogram -> LOW/medium entropy; uniform or Gaussian NOISE
+    fills the range evenly -> HIGH entropy near the 2048-bin max of 11 bits. A two-pass per-sample
+    histogram (max first, then bin) so the result is order-independent."""
+    vals=[]
+    for x in samples:
+        a=np.abs(np.asarray(x,dtype=np.float64).ravel())
+        if a.size==0: continue
+        mx=a.max()
+        if mx<=0: vals.append(0.0); continue          # constant / all-zero frame
+        h,_=np.histogram(a,bins=bins,range=(0.0,mx))
+        p=h[h>0].astype(np.float64)/h.sum()
+        vals.append(float(-(p*np.log2(p)).sum()))
+    return float(np.mean(vals)) if vals else 0.0
+
+def _calib_looks_real(samples, noise_bits=9.0, degenerate_bits=1.0):
+    """Is this calibration set real data, or noise/degenerate the fidelity gate must NOT trust?
+    Returns (ok, bits, reason). Thresholds are MEASURED, not guessed: on this repo's coco128 real
+    frames entropy ran 5.8-7.9 bits (mean 7.6); uniform [0,1] noise = 11.0; |Gaussian| = 9.8;
+    constant = 0.0. So >9.0 bits reads as random noise and <1.0 as constant/degenerate -- either way
+    the activation ranges are meaningless and a PASS would be fiction. (Pixel-entropy proxy; it flags
+    the random-calibration case the GB10 MoviNet run hit, where a 'calib' that is really noise would
+    otherwise be treated as real just because frames were passed.)"""
+    if not samples: return False, 0.0, "no calibration frames"
+    bits=_calib_entropy_bits(samples)
+    if bits>noise_bits:      return False, bits, f"looks like random noise (entropy {bits:.2f} bits > {noise_bits})"
+    if bits<degenerate_bits: return False, bits, f"looks constant/degenerate (entropy {bits:.2f} bits < {degenerate_bits})"
+    return True, bits, f"natural (entropy {bits:.2f} bits)"
 
 def _fp16_to_fp32(src, dst):
     """Convert an FP16 ONNX (common for ReID/embedding exports like OSNet) to FP32 so it can be
@@ -573,6 +603,38 @@ def _signal_corr(a,b,pct=99.0):
     if m.sum()<2: return _corr(a,b)
     return _corr(a[m],b[m])
 
+_CUDNN_HINTED=False
+def _cudnn_hint(stderr=""):
+    """If a GPU EP failed because cuDNN cannot be loaded, print the exact LD_LIBRARY_PATH fix and stop.
+    Common on pip stacks: onnxruntime-gpu needs libcudnn.so.9, but only torch (or the nvidia-cudnn
+    wheel) ships it, bundled under <site-packages>/nvidia/cudnn/lib and NOT on the loader path -> ORT's
+    GPU Conv dies on first use. We advise only; we never mutate the environment. Stays silent on a
+    genuine CPU-only box (no bundled cuDNN to point at), so it is not noise there."""
+    global _CUDNN_HINTED
+    if _CUDNN_HINTED: return
+    import ctypes, glob, site
+    try:
+        ctypes.CDLL("libcudnn.so.9"); return                   # already loadable -> cuDNN is not the problem
+    except OSError:
+        pass
+    paths=[]
+    try:
+        import torch
+        paths.append(os.path.join(os.path.dirname(torch.__file__),"..","nvidia","cudnn","lib"))
+    except Exception: pass
+    sps=list(getattr(site,"getsitepackages",lambda:[])() or [])
+    up=getattr(site,"getusersitepackages",None)
+    if up:
+        try: sps.append(up())
+        except Exception: pass
+    for sp in sps: paths.append(os.path.join(sp,"nvidia","cudnn","lib"))
+    found=[p for p in paths if glob.glob(os.path.join(p,"libcudnn.so.9*"))]
+    if found:                                                  # a bundled cuDNN exists, just off the path
+        _CUDNN_HINTED=True
+        p=os.path.realpath(found[0])
+        print(f"[cudnn] GPU EP could not load libcudnn.so.9 (it is not on the loader path), but a bundled "
+              f"copy exists.\n[cudnn] Fix, then re-run:  export LD_LIBRARY_PATH={p}:$LD_LIBRARY_PATH")
+
 _GPU_USABLE=None
 def _gpu_usable():
     """True only if a GPU EP can ACTUALLY create a session. ORT lists CUDA/TensorRT EPs whenever it
@@ -596,7 +658,11 @@ def _gpu_usable():
            "assert 'CUDAExecutionProvider' in s.get_providers();"
            "s.run(None,{'x':n.ones((1,1,4,4),n.float32)})")
     try:
-        _GPU_USABLE=subprocess.run([sys.executable,"-c",probe],capture_output=True,timeout=60).returncode==0
+        r=subprocess.run([sys.executable,"-c",probe],capture_output=True,timeout=60)
+        _GPU_USABLE=r.returncode==0
+        if not _GPU_USABLE:                                    # advise on the common cuDNN-path failure
+            try: _cudnn_hint(r.stderr.decode("utf-8","ignore"))
+            except Exception: pass
     except Exception:
         _GPU_USABLE=False
     return _GPU_USABLE
@@ -761,6 +827,12 @@ def benchmark(src,dst,shape=None,n=100,images=None):
             m50,m,ng=_detector_self_map(aa,bb)
             if ng: det_map50.append(m50); det_map.append(m)
     det_n=len(det_iou)
+    # Validity guard: frames were passed, but are they REAL data? Noise/constant calib yields meaningless
+    # activation ranges, so it must NOT count as a verified run (it drops to UNVERIFIED, exit 4).
+    if images is None:
+        _cal_ok,_cal_bits,_cal_why=False,0.0,"no real calibration (random inputs)"
+    else:
+        _cal_ok,_cal_bits,_cal_why=_calib_looks_real(images)
     return {"provider":prov,"fp_ms":fp_ms,"q_ms":q_ms,"fp_p50":fp_p50,"q_p50":q_p50,"det_seen":det_seen,
             "det_fg_iou":(float(np.mean(det_iou)) if det_n else None),
             "det_flip_rate":(float(np.mean(det_flip)) if det_n else None),
@@ -769,7 +841,7 @@ def benchmark(src,dst,shape=None,n=100,images=None):
             "det_self_map":(float(np.mean(det_map)) if det_map else None),
             "fp_p95":fp_p95,"q_p95":q_p95,"speedup":(fp_p50/q_p50 if q_p50 else 0.0),
             "top1_agree":(ag/k if k else None),"corr":float(np.mean(full)),"signal_corr":float(np.mean(sig)),
-            "on_real":images is not None,
+            "on_real":_cal_ok,"calib_bits":_cal_bits,"calib_verdict":_cal_why,
             "fp_mb":os.path.getsize(src)/1e6,"q_mb":os.path.getsize(dst)/1e6}
 
 def _save_report(src,dst,method,b,verdict):
@@ -1191,7 +1263,11 @@ def optimize(src, input_shape=None, calib=None, mode="int8", report=True, gate=0
               "(looks like random/blank data) — pass REAL frames via --calib to measure detection fidelity")
     # Gate = FIDELITY to the FP32 model (not ground-truth accuracy), and only meaningful on REAL data.
     if not b["on_real"]:
-        verdict="UNVERIFIED — random calibration; fidelity NOT validated (pass real --calib)"; shippable=False
+        if imgs is not None:                                   # frames WERE passed but failed the validity guard
+            verdict=(f"UNVERIFIED — calibration {b.get('calib_verdict','looks non-real')}; "
+                     f"fidelity NOT validated (pass REAL images, not noise)"); shippable=False
+        else:
+            verdict="UNVERIFIED — random calibration; fidelity NOT validated (pass real --calib)"; shippable=False
     elif b["signal_corr"]>=gate:
         verdict="PASS — high fidelity to FP32 (fidelity, NOT a ground-truth accuracy check)"; shippable=True
     else:
@@ -1220,6 +1296,93 @@ def optimize(src, input_shape=None, calib=None, mode="int8", report=True, gate=0
         return None,b
     print(f"[output] {dst}")
     return dst,b
+
+def weight_sparsity(model_path, threshold=1e-6):
+    """Fraction of (near-)zero weights across an ONNX model's initializers -- a quick sparsity metric
+    for the optimization report ('X% zero weights'). Pure NumPy; reads initializers only, runs nothing.
+    |w| <= threshold counts as zero. Returns {total_weights, zero_weights, sparsity, per_tensor}."""
+    from onnx import numpy_helper
+    m=onnx.load(model_path); tot=0; zero=0; per={}
+    for init in m.graph.initializer:
+        a=numpy_helper.to_array(init)
+        if a.dtype.kind not in "fi": continue                  # float/int weights only
+        n=int(a.size); z=int(np.sum(np.abs(a)<=threshold)); tot+=n; zero+=z
+        if n: per[init.name]=z/n
+    return {"total_weights":tot,"zero_weights":zero,"sparsity":(zero/tot if tot else 0.0),"per_tensor":per}
+
+def quantize_int4_awq(W, act_abs_mean=None, group_size=128, alpha=0.5):
+    """Reference / ANALYSIS: AWQ-style salient-channel symmetric INT4 group weight-only quantization.
+    Returns the DEQUANTIZED weights (float32) so you can MEASURE the error AWQ saves vs naive INT4
+    (measured ~26% lower output RMSE on salient-activation layers; see evals/int4.py). act_abs_mean =
+    per-input-channel mean |activation| from calibration (the 'saliency'); None -> plain group INT4.
+    NOTE: this returns weights for MEASUREMENT, not a deployable graph. For deployable INT4 in ONNX use
+    quantize_transformer() (MatMulNBits). W shape: [out, in]."""
+    W=np.asarray(W,dtype=np.float32); out,inn=W.shape
+    if act_abs_mean is not None:
+        s=(np.asarray(act_abs_mean,np.float64)+1e-8)**float(alpha); s=(s/s.mean()).astype(np.float32)
+    else:
+        s=np.ones(inn,np.float32)
+    Ws=W*s[None,:]; Wq=np.empty_like(Ws)
+    for g0 in range(0,inn,group_size):
+        blk=Ws[:,g0:g0+group_size]; mx=np.abs(blk).max(axis=1,keepdims=True)+1e-8; sc=mx/7.0
+        Wq[:,g0:g0+group_size]=np.clip(np.round(blk/sc),-8,7)*sc
+    return (Wq/s[None,:]).astype(np.float32)
+
+def _hadamard(n):
+    """Normalized (orthonormal) n x n Walsh-Hadamard matrix Q, Q @ Q.T = I. n must be a power of 2.
+    Sylvester construction (Sylvester 1867)."""
+    H=np.array([[1.0]],dtype=np.float64)
+    while H.shape[0]<n: H=np.block([[H,H],[H,-H]])
+    if H.shape[0]!=n: raise ValueError(f"hadamard size must be a power of 2, got {n}")
+    return H/np.sqrt(n)
+
+def hadamard_rotate_pair(W1, W2):
+    """QuaRot-style outlier rotation for two CONSECUTIVE linear ops with NO non-linearity between
+    them (e.g. attention V_proj -> Out_proj, or a residual's two projections). Inserts an orthogonal
+    Hadamard rotation Q between them, PRE-FOLDED into the weights, so the FP32 output is unchanged but
+    the intermediate activation's outlier channels are spread evenly -> much lower INT8/INT4 quant
+    error, with ZERO extra runtime op. Convention h = x@W1 ; y = h@W2  (W1:[d,k], W2:[k,d], k a power
+    of 2). Returns (W1', W2') with x@W1'@W2' == x@W1@W2 (FP-exact). Measured end-to-end through this
+    package's static-INT8 path (evals/quarot_e2e.py): cosine-to-FP32 0.9787 -> 0.9998, FP preserved to
+    1e-7. To deploy, rewrite the two adjacent linear initializers in the ONNX graph with these.
+    Based on QuaRot (Ashkboos et al. 2024); the Hadamard matrix is Sylvester's (1867). This is a
+    helper for a matched pair; auto-detecting such pairs in an arbitrary transformer graph is a
+    separate, model-specific step (validate real task accuracy before shipping a rotated model)."""
+    W1=np.asarray(W1,dtype=np.float32); W2=np.asarray(W2,dtype=np.float32)
+    k=W1.shape[1]
+    if k!=W2.shape[0]: raise ValueError(f"inner dims must match: W1 is [...,{k}], W2 is [{W2.shape[0]},...]")
+    Q=_hadamard(k)
+    return (W1@Q.T).astype(np.float32), (Q@W2).astype(np.float32)
+
+def emit_trt(onnx_path, out=None, fp16=True, int8=False, best=True, workspace_mb=4096):
+    """Compile an ONNX to a TensorRT .engine ON THE TARGET GPU via trtexec. This is where real
+    deployment speed comes from: ORT-CUDA runs the graph node-by-node, while TensorRT fuses layers and
+    autotunes the fastest kernel PER LAYER for this exact GPU -- the 66ms->20ms gap in the GB10 report.
+    An .engine is GPU + driver + TRT-version specific, so it cannot be built in the cloud or shipped
+    prebuilt; it is built here, on the box it runs on. best=True lets TensorRT choose the fastest
+    precision per layer (FP16/INT8/FP8 as the hardware supports). If trtexec is absent (e.g. an x86 dev
+    box with no TensorRT) we print the exact command to run on the Jetson/Orin/GB10 instead of failing."""
+    import shutil, subprocess
+    out=out or (os.path.splitext(onnx_path)[0]+".engine")
+    flags=[f"--onnx={onnx_path}", f"--saveEngine={out}", f"--memPoolSize=workspace:{workspace_mb}"]
+    if best: flags.append("--best")                            # per-layer fastest precision (covers fp16/int8/fp8)
+    else:
+        if fp16: flags.append("--fp16")
+        if int8: flags.append("--int8")
+    cmd=["trtexec"]+flags
+    if not shutil.which("trtexec"):
+        print("[emit-trt] trtexec not found here (no local TensorRT). Run this ON the target GPU "
+              "(Jetson/Orin/GB10):\n  "+" ".join(cmd))
+        return None
+    print("[emit-trt] "+" ".join(cmd))
+    try:
+        subprocess.run(cmd, check=True)
+    except subprocess.CalledProcessError as e:
+        print(f"[emit-trt] trtexec exit {e.returncode}: the ONNX is valid but the engine build failed on "
+              f"this host. Try best=False with --fp16 only, or check the TensorRT version.")
+        return None
+    print(f"[emit-trt] engine -> {out}")
+    return out
 
 def _cli(argv=None):
     """edge-optimize MODEL [--shape ..] [--calib DIR] [--mode int8|fp16|fuse|auto] [--gate 0.9] [--head-hops N]
@@ -1251,6 +1414,7 @@ def _cli(argv=None):
         help="activation calibration; percentile (default) clips outliers like glare")
     p.add_argument("--quant-head", action="store_true", help="also quantize the detection head (smaller, risky)")
     p.add_argument("--tensorrt", action="store_true", help="emit a TensorRT-buildable INT8 QDQ (symmetric INT8 acts + bias FP32); needed for Jetson/Orin trtexec")
+    p.add_argument("--emit-trt", action="store_true", help="after a PASS, compile the ONNX to a .engine on THIS GPU via trtexec --best (per-layer fastest precision); prints the command if trtexec is absent. Real deployment speed (66ms ORT -> 20ms engine)")
     p.add_argument("--bias-correct", action="store_true", help="try analytical INT8 bias correction (auto-gated: kept only if held-out fidelity improves, e.g. transformer embeddings; auto-reverts on detectors)")
     p.add_argument("--low-memory", action="store_true", help="stream calibration in chunks (bounded RAM, exact ranges) instead of ORT's hoard-all (7+GB); auto-on under ~8GB free RAM. For Jetson/low-RAM")
     p.add_argument("--obc-compensate", action="store_true", help="opt-in NSR-gated GPTQ weight pre-compensation (pure-NumPy, no torch): ~2x lower per-layer INT8 MSE on sensitive layers. Validate end-to-end mAP on a LABELLED set")
@@ -1272,5 +1436,7 @@ def _cli(argv=None):
         sys.exit(2)                                             # 2 = could not load/optimize (unsupported format)
     if res is None: sys.exit(2)                                 # could not optimize (unsupported/skip/read error)
     dst,b=res
-    if dst is not None: sys.exit(0)                             # PASS, fidelity-verified, file written
+    if dst is not None:
+        if getattr(a,"emit_trt",False): emit_trt(dst)          # compile to .engine on this GPU (or print the cmd)
+        sys.exit(0)                                            # PASS, fidelity-verified, file written
     sys.exit(3 if b.get("on_real") else 4)                      # 3 = FAILED gate; 4 = UNVERIFIED (random calib)

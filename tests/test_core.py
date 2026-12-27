@@ -100,3 +100,20 @@ def test_cli_gate_fail_exits_3(tmp_path):
                         "--calib", str(cdir), "--gate", "1.1", "--no-report"],
                        capture_output=True, text=True)
     assert r.returncode == 3, f"expected exit 3 (gate FAIL), got {r.returncode}"
+
+
+def test_hadamard_rotate_pair_fp_exact():
+    """QuaRot adjacent-layer rotation must preserve FP32 output exactly and flatten outliers."""
+    import numpy as np, edge_optimize as e
+    rng = np.random.default_rng(7)
+    d, k = 64, 128
+    W1 = rng.standard_normal((d, k)).astype(np.float32) * 0.1
+    W1[:, rng.choice(k, 3, replace=False)] *= 15          # intermediate outlier channels
+    W2 = rng.standard_normal((k, d)).astype(np.float32) * 0.1
+    x = (rng.standard_normal((8, d)) * 0.3).astype(np.float32)
+    W1r, W2r = e.hadamard_rotate_pair(W1, W2)
+    y = (x @ W1) @ W2
+    yr = (x @ W1r) @ W2r
+    cos = float(np.sum(y * yr) / (np.linalg.norm(y) * np.linalg.norm(yr)))
+    assert cos > 0.999999, f"FP output not preserved: cos={cos}"
+    assert np.abs(x @ W1r).max() < np.abs(x @ W1).max(), "rotation did not flatten outliers"
