@@ -17,10 +17,14 @@ What is verified, on an x86-64 CPU, by the self-tests and measurement scripts:
 - `dual_int8.c` — dual-residual INT8 (~14-bit effective at 2 bytes/value) + 4-way
   cross-term GEMM. Measured on an outlier-heavy layer: single-INT8 cosine 0.9995 →
   **dual-INT8 cosine 1.00000** vs FP32.
-- `pramana_runtime.c` — zero-im2col sliding-window conv2d, fused requant+activation,
-  max/avg pool, add, concat, a bump arena allocator (zero malloc in the hot path), and
-  a tiny graph executor. Runtime self-test PASS. A real 3×3 conv (8×8×16 → 8×8×32)
-  measured **cosine 0.99971** vs an FP32 reference.
+- `pramana_runtime.c` — zero-im2col sliding-window conv2d (single- and dual-INT8),
+  fused requant+activation, max/avg pool, add, concat, a bump arena allocator (zero
+  malloc in the hot path), and a tiny graph executor. Runtime self-test PASS. A real
+  3×3 conv (8×8×16 → 8×8×32) measured **cosine 0.99971** (single-INT8) vs an FP32
+  reference. On the same conv with injected activation outliers (spikes +9/-11/+8),
+  single-INT8 drops to cosine 0.99856 (MSE 2.6e-3) while the **dual-INT8 conv path
+  recovers to cosine 1.00000 (MSE 1.1e-7)** — ~23,000× lower error at 2 bytes/value,
+  using 2048 bytes of scratch.
 
 What is **NOT** yet done (honest):
 
