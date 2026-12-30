@@ -1,0 +1,5 @@
+*.so
+*.engine
+.trt_cache/
+trt_cache/
+__pycache__/
