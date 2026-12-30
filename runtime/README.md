@@ -48,12 +48,34 @@ per-arch (`#if __aarch64__`), with both the mainline NEON (`>>18`) and Tegra Car
 - **INT8 does NOT help OSNet** (measured): CUDA EP INT8 ~2.7× slower than FP32; TensorRT INT8
   embedding collapses (cosine 0.67). OSNet/ReID ships FP16. CNN classifiers can use TRT INT8
   behind an accuracy gate; ViT needs QAT.
+- **Direct-TensorRT engine path, x86 GTX 1650 Ti (independently measured):** resnet18 FP16
+  engine built + cached in 63.5 s (28 MB); batch-1 977 crops/s (1.02 ms), batch-32 2314 crops/s
+  (0.43 ms/crop, 2.37× batch); 3.7× faster than ORT-CUDA FP32. Fidelity vs the FP32 ONNX
+  reference: cosine 0.999999, top-1 100% → gate PASS. These are the engine's own numbers via
+  the `tensorrt` bindings; `trt_backend.py`'s per-call Python wrapper adds a small fixed
+  overhead that amortizes with batch.
+
+## The ORT-TensorRT crash, and why this uses the `tensorrt` bindings
+
+onnxruntime's `TensorrtExecutionProvider` **core-dumped (SIGSEGV)** here: onnxruntime 1.23.2's
+TRT-EP bridge is ABI-mismatched against the installed `tensorrt 10.0.0b6` beta (it expects a
+different TRT; struct offsets drift → bad-pointer deref). The GPU and TensorRT themselves are
+fine — a direct `tensorrt` engine build + run works (numbers above). So `trt_backend.py` drives
+TensorRT through the **Python `tensorrt` bindings** (same libnvinfer, same zero-copy
+`set_tensor_address` + `execute_async_v3`, ~4× faster than ORT-CUDA) instead of the fragile ORT
+bridge. `safe_probe_ort_trt()` still lets a caller test the ORT-TRT EP, but in a **child process**
+so an ABI SIGSEGV cannot kill the main process. A C++ bridge would do the identical work (the
+heavy lifting is inside libnvinfer either way) and buys no speed — it only matters for a pure
+C++/no-Python deployment, and it needs the TensorRT dev headers (`NvInfer.h`), which a runtime-
+only install does not ship.
 
 ## NOT independently confirmed here
 
 The package also carries x86 RTX PRO 6000 inference numbers (batch-scaling to 14.7×) and a
 GPU-fused CUDA preprocess path (OrtIoBinding / Jetson unified memory) that are **code-ready
-but not re-measured in this repo** — treat them as pending until re-run on that hardware.
+but not re-measured in this repo** — treat them as pending until re-run on that hardware. The
+Jetson AGX Orin TensorRT numbers above were measured by the author on-device; the GTX 1650 Ti
+TensorRT numbers were measured in this repo.
 
 ## Honest framing
 
